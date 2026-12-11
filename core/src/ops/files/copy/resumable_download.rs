@@ -246,15 +246,39 @@ pub async fn execute_resumable_pull<'a>(
 		.ok_or_else(|| anyhow::anyhow!("Source must be a physical path for PULL operation"))?;
 
 	let library = ctx.library();
-	let source_device_id = library
+	let core_ctx = library.core_context();
+	let mut source_device_id = library
 		.resolve_device_slug(source_device_slug)
-		.ok_or_else(|| {
-			anyhow::anyhow!(
-				"Could not resolve source device slug '{}' to UUID in library {}",
-				source_device_slug,
-				library.id()
-			)
-		})?;
+		.or_else(|| core_ctx.device_manager.resolve_by_slug(source_device_slug));
+	if source_device_id.is_none() {
+		// On daemon restart, libraries open and resume interrupted jobs before networking
+		// finishes loading paired-device slug mappings into memory.
+		if wait_for_networking(ctx).await.is_ok() {
+			let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+			loop {
+				source_device_id = library
+					.resolve_device_slug(source_device_slug)
+					.or_else(|| core_ctx.device_manager.resolve_by_slug(source_device_slug));
+				if source_device_id.is_some() || tokio::time::Instant::now() >= deadline {
+					break;
+				}
+				tokio::select! {
+					_ = tokio::time::sleep(Duration::from_millis(50)) => {}
+					kind = ctx.wait_interrupt_kind() => {
+						let _ = kind;
+						return Err(JobError::Interrupted.into());
+					}
+				}
+			}
+		}
+	}
+	let source_device_id = source_device_id.ok_or_else(|| {
+		anyhow::anyhow!(
+			"Could not resolve source device slug '{}' to UUID in library {}",
+			source_device_slug,
+			library.id()
+		)
+	})?;
 
 	let mut checkpoints = load_checkpoints(ctx).await?.unwrap_or_default();
 	let final_dest_path = resolve_dest_file_path(dest_path_input, source_path).await?;
