@@ -773,6 +773,13 @@ async fn register_default_protocol_handlers(
 		networking.device_registry(),
 	);
 
+	// Identity-bound resumable file downloads from attached sources or explicit grants
+	let download_handler = service::network::protocol::DownloadProtocolHandler::new(
+		context.clone(),
+		networking.device_registry(),
+		file_transfer_handler.allowed_paths_handle(),
+	);
+
 	// Wire method calls from paired devices, executed through the same
 	// registries the local socket uses
 	let remote_ops_handler = service::network::protocol::RemoteOpsProtocolHandler::new(
@@ -788,6 +795,7 @@ async fn register_default_protocol_handlers(
 		registry.register_handler(Arc::new(file_transfer_handler))?;
 		registry.register_handler(Arc::new(job_activity_handler))?;
 		registry.register_handler(Arc::new(byterange_handler))?;
+		registry.register_handler(Arc::new(download_handler))?;
 		registry.register_handler(Arc::new(remote_ops_handler))?;
 		registry.register_handler(networking.sync_multiplexer().clone())?;
 		logger

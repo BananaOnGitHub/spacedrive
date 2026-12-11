@@ -2,8 +2,8 @@
 
 use crate::service::network::{
 	core::{
-		NetworkEvent, BYTERANGE_ALPN, FILE_TRANSFER_ALPN, JOB_ACTIVITY_ALPN, MESSAGING_ALPN,
-		PAIRING_ALPN, REMOTE_OPS_ALPN, SYNC_ALPN,
+		NetworkEvent, BYTERANGE_ALPN, DOWNLOAD_ALPN, FILE_TRANSFER_ALPN, JOB_ACTIVITY_ALPN,
+		MESSAGING_ALPN, PAIRING_ALPN, REMOTE_OPS_ALPN, SYNC_ALPN,
 	},
 	device::DeviceRegistry,
 	protocol::ProtocolRegistry,
@@ -434,6 +434,14 @@ impl NetworkingEventLoop {
 					} else if alpn_bytes == BYTERANGE_ALPN {
 						let registry = protocol_registry.read().await;
 						if let Some(handler) = registry.get_handler("byterange") {
+							handler
+								.handle_stream(Box::new(send), Box::new(recv), remote_node_id)
+								.await;
+						}
+						continue;
+					} else if alpn_bytes == DOWNLOAD_ALPN {
+						let registry = protocol_registry.read().await;
+						if let Some(handler) = registry.get_handler("download") {
 							handler
 								.handle_stream(Box::new(send), Box::new(recv), remote_node_id)
 								.await;

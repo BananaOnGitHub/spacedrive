@@ -365,6 +365,11 @@ impl FileTransferProtocolHandler {
 		}
 	}
 
+	/// Shared handle to the explicit allowed-path roots for read containment.
+	pub fn allowed_paths_handle(&self) -> Arc<RwLock<Vec<PathBuf>>> {
+		self.allowed_paths.clone()
+	}
+
 	/// Set the core context for source root lookup.
 	/// This enables the handler to allow every registered source root.
 	pub fn set_context(&mut self, context: std::sync::Arc<crate::context::CoreContext>) {

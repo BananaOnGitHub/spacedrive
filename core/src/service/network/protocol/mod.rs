@@ -1,6 +1,7 @@
 //! Protocol handling system for different message types
 
 pub mod byterange;
+pub mod download;
 pub mod file_delete;
 pub mod file_transfer;
 pub mod job_activity;
@@ -20,6 +21,10 @@ use uuid::Uuid;
 
 pub use byterange::{
 	ByteRangeProtocolHandler, ByteRangeRequest, ByteRangeResponse, RemoteSourceInfo,
+};
+pub use download::{
+	DownloadErrorCode, DownloadProtocolHandler, DownloadRequest, DownloadResponse,
+	DownloadStreamFrame, DownloadTarget, SourceFileManifest, DOWNLOAD_CHUNK_SIZE,
 };
 pub use file_delete::FileDeleteProtocolHandler;
 pub use file_transfer::{

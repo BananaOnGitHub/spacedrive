@@ -27,6 +27,7 @@ pub const MESSAGING_ALPN: &[u8] = b"spacedrive/messaging/1";
 pub const SYNC_ALPN: &[u8] = b"spacedrive/sync/1";
 pub const JOB_ACTIVITY_ALPN: &[u8] = b"spacedrive/jobactivity/1";
 pub const BYTERANGE_ALPN: &[u8] = b"spacedrive/byterange/1";
+pub const DOWNLOAD_ALPN: &[u8] = b"spacedrive/download/1";
 pub const REMOTE_OPS_ALPN: &[u8] = b"spacedrive/remoteops/1";
 
 /// Environment variable naming a relay server to use instead of the n0 defaults.
@@ -280,6 +281,7 @@ impl NetworkingService {
 					SYNC_ALPN.to_vec(),
 					JOB_ACTIVITY_ALPN.to_vec(),
 					BYTERANGE_ALPN.to_vec(),
+					DOWNLOAD_ALPN.to_vec(),
 					REMOTE_OPS_ALPN.to_vec(),
 				])
 				.relay_mode(relay_mode)
