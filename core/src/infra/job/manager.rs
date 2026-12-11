@@ -683,6 +683,7 @@ impl JobManager {
 			.device_id()
 			.unwrap_or_else(|_| uuid::Uuid::nil());
 
+		let status_rx_for_progress = status_tx.subscribe();
 		tokio::spawn(async move {
 			let mut progress_rx: mpsc::UnboundedReceiver<Progress> = progress_rx;
 			let mut last_db_update = std::time::Instant::now();
@@ -751,8 +752,8 @@ impl JobManager {
 				});
 			}
 
-			// Final progress update when channel closes
-			if should_persist {
+			// Final progress update when channel closes (only if job has not already written terminal state)
+			if should_persist && !status_rx_for_progress.borrow().is_terminal() {
 				if let Some(final_progress) = &*latest_progress_clone.lock().await {
 					if let Err(e) = job_db_clone
 						.update_progress(job_id_clone, final_progress)
@@ -1489,7 +1490,8 @@ impl JobManager {
 							job_record.state.len()
 						);
 						// Create channels for the resumed job
-						let (status_tx, status_rx) = watch::channel(JobStatus::Paused);
+						let (status_tx, mut status_rx) = watch::channel(JobStatus::Queued);
+						let status_rx_for_progress = status_tx.subscribe();
 						let (progress_tx, progress_rx) = mpsc::unbounded_channel::<Progress>();
 						let (broadcast_tx, broadcast_rx) = broadcast::channel::<Progress>(100);
 
@@ -1570,16 +1572,18 @@ impl JobManager {
 								});
 							}
 
-							// Final progress update when channel closes
-							if let Some(final_progress) = &*latest_progress_clone.lock().await {
-								if let Err(e) = job_db_clone
-									.update_progress(job_id_clone, final_progress)
-									.await
-								{
-									debug!(
-										"Failed to persist final job progress to database: {}",
-										e
-									);
+							// Final progress update when channel closes (only if job has not already written terminal state)
+							if !status_rx_for_progress.borrow().is_terminal() {
+								if let Some(final_progress) = &*latest_progress_clone.lock().await {
+									if let Err(e) = job_db_clone
+										.update_progress(job_id_clone, final_progress)
+										.await
+									{
+										debug!(
+											"Failed to persist final job progress to database: {}",
+											e
+										);
+									}
 								}
 							}
 						});
@@ -1608,7 +1612,7 @@ impl JobManager {
 							id: job_id,
 							job_name: job_name.clone(),
 							task_handle: Arc::new(Mutex::new(None)),
-							status_rx,
+							status_rx: status_rx.clone(),
 							progress_rx: broadcast_rx,
 							output: Arc::new(Mutex::new(None)),
 						};
@@ -1690,7 +1694,6 @@ impl JobManager {
 									.device_id()
 									.unwrap_or_else(|_| uuid::Uuid::nil());
 								tokio::spawn(async move {
-									let mut status_rx = status_tx.subscribe();
 									while status_rx.changed().await.is_ok() {
 										let status = *status_rx.borrow();
 										match status {
@@ -1799,36 +1802,6 @@ impl JobManager {
 									"DEBUG: Attempting to update resumed job {} status to Running",
 									job_id
 								);
-								if let Some(running_job) =
-									self.running_jobs.read().await.get(&job_id)
-								{
-									if let Err(e) = running_job.status_tx.send(JobStatus::Running) {
-										warn!("Failed to update resumed job status: {}", e);
-									} else {
-										warn!(
-											"DEBUG: Successfully sent Running status to job {}",
-											job_id
-										);
-									}
-								} else {
-									warn!("DEBUG: Job {} not found in running_jobs when trying to update status", job_id);
-								}
-
-								// Update database status
-								warn!("DEBUG: Attempting to update database status for job {} to Running", job_id);
-								use sea_orm::{ActiveModelTrait, ActiveValue::Set};
-								let mut job_model = database::jobs::ActiveModel {
-									id: Set(job_id.to_string()),
-									status: Set(JobStatus::Running.to_string()),
-									paused_at: Set(None),
-									..Default::default()
-								};
-								if let Err(e) = job_model.update(self.db.conn()).await {
-									warn!("Failed to update resumed job status in database: {}", e);
-								} else {
-									warn!("DEBUG: Successfully updated database status for job {} to Running", job_id);
-								}
-
 								info!("Successfully resumed job {}: {}", job_id, job_record.name);
 							}
 							Err(e) => {
@@ -1931,69 +1904,100 @@ impl JobManager {
 		Ok(())
 	}
 
-	/// Cancel a running job and remove it from the database
-	/// Works on both in-memory jobs and stale database entries
+	/// Cancel a running, paused, queued, or stale job and mark it cancelled in the database.
 	pub async fn cancel_job(&self, job_id: JobId) -> JobResult<()> {
-		use database::jobs;
+		use database::{checkpoint, jobs};
 
-		// Check if job is in running_jobs memory map
-		let is_in_memory = {
+		let active = {
 			let running_jobs = self.running_jobs.read().await;
-			running_jobs.contains_key(&job_id)
+			match running_jobs.get(&job_id) {
+				Some(running_job) if running_job.handle.status().is_terminal() => {
+					return Err(JobError::invalid_state(&format!(
+						"Cannot cancel job in {:?} state",
+						running_job.handle.status()
+					)));
+				}
+				Some(running_job) => Some((
+					running_job.handle.status(),
+					running_job.task_handle.remote_controller(),
+					running_job.status_tx.clone(),
+					running_job.status_tx.subscribe(),
+				)),
+				None => None,
+			}
 		};
 
-		// Cancel if in memory
-		if is_in_memory {
-			let task = {
-				let running_jobs = self.running_jobs.read().await;
-				match running_jobs.get(&job_id) {
-					// Check if job is in a cancellable state
-					Some(running_job) if running_job.handle.status().is_terminal() => {
-						return Err(JobError::invalid_state(&format!(
-							"Cannot cancel job in {:?} state",
-							running_job.handle.status()
-						)));
-					}
-					Some(running_job) => Some(running_job.task_handle.remote_controller()),
-					None => None,
-				}
-			};
+		let is_in_memory = active.is_some();
+		let mut settled_terminal = false;
 
-			// Not under the lock, for the same reason as a pause.
-			if let Some(task) = task {
-				if let Err(e) = task.cancel().await {
-					warn!("Failed to send cancel signal to job {}: {}", job_id, e);
-				}
+		if let Some((current_status, task, status_tx, mut status_rx)) = active {
+			if let Err(e) = task.cancel().await {
+				warn!("Failed to send cancel signal to job {}: {}", job_id, e);
 			}
 
-			// Remove from running jobs map
-			self.running_jobs.write().await.remove(&job_id);
+			// Wait for executor cleanup + DB update if the task is currently running.
+			if current_status == JobStatus::Running {
+				let wait_result =
+					tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+						while !status_rx.borrow().is_terminal() {
+							if status_rx.changed().await.is_err() {
+								break;
+							}
+						}
+					})
+					.await;
+				settled_terminal = wait_result.is_ok() && status_rx.borrow().is_terminal();
+			}
 
-			// Wait for cancellation to complete
-			tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+			if !settled_terminal {
+				let _ = status_tx.send(JobStatus::Cancelled);
+				self.running_jobs.write().await.remove(&job_id);
+			}
 		}
 
-		// Check if job exists in database
 		let db_job = jobs::Entity::find_by_id(job_id.to_string())
 			.one(self.db.conn())
 			.await?;
 
-		// Delete from database if it exists
-		if db_job.is_some() {
-			let result = jobs::Entity::delete_by_id(job_id.to_string())
-				.exec(self.db.conn())
-				.await?;
+		if let Some(ref model) = db_job {
+			let db_status = match model.status.as_str() {
+				"queued" => JobStatus::Queued,
+				"running" => JobStatus::Running,
+				"paused" => JobStatus::Paused,
+				"completed" => JobStatus::Completed,
+				"failed" => JobStatus::Failed,
+				"cancelled" => JobStatus::Cancelled,
+				_ => JobStatus::Running,
+			};
 
-			if result.rows_affected == 0 {
-				return Err(JobError::NotFound(format!(
-					"Job {} not found in database",
-					job_id
+			if !is_in_memory && db_status.is_terminal() {
+				return Err(JobError::invalid_state(&format!(
+					"Cannot cancel job in {:?} state",
+					db_status
 				)));
 			}
-		}
 
-		// If job wasn't in memory OR database, it doesn't exist
-		if !is_in_memory && db_job.is_none() {
+			if !db_status.is_terminal() {
+				self.db
+					.update_status_and_progress(job_id, JobStatus::Cancelled, None, None)
+					.await?;
+				let _ = checkpoint::Entity::delete_by_id(job_id.to_string())
+					.exec(self.db.conn())
+					.await;
+				if !is_in_memory {
+					let device_id = self
+						.context
+						.device_manager
+						.device_id()
+						.unwrap_or_else(|_| uuid::Uuid::nil());
+					self.context.events.emit(Event::JobCancelled {
+						job_id: job_id.to_string(),
+						job_type: model.name.clone(),
+						device_id,
+					});
+				}
+			}
+		} else if !is_in_memory {
 			return Err(JobError::NotFound(format!("Job {} not found", job_id)));
 		}
 
@@ -2080,7 +2084,7 @@ impl JobManager {
 			job_model.update(self.db.conn()).await?;
 
 			// Create channels
-			let (status_tx, status_rx) = watch::channel(JobStatus::Running);
+			let (status_tx, mut status_rx) = watch::channel(JobStatus::Running);
 			let (progress_tx, progress_rx) = mpsc::unbounded_channel::<Progress>();
 			let (broadcast_tx, broadcast_rx) = broadcast::channel::<Progress>(100);
 
@@ -2145,7 +2149,7 @@ impl JobManager {
 				id: job_id,
 				job_name: job_name.clone(),
 				task_handle: Arc::new(Mutex::new(None)),
-				status_rx,
+				status_rx: status_rx.clone(),
 				progress_rx: broadcast_rx,
 				output: Arc::new(Mutex::new(None)),
 			};
@@ -2213,7 +2217,6 @@ impl JobManager {
 				.device_id()
 				.unwrap_or_else(|_| uuid::Uuid::nil());
 			tokio::spawn(async move {
-				let mut status_rx = status_tx.subscribe();
 				while status_rx.changed().await.is_ok() {
 					let status = *status_rx.borrow();
 					match status {
