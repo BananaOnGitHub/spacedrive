@@ -517,6 +517,17 @@ impl<J: JobHandler> JobExecutor<J> {
 					.await;
 			}
 			Ok(ExecStatus::Canceled) => {
+				if let Ok(Some(checkpoint_bytes)) = self
+					.state
+					.checkpoint_handler
+					.load_checkpoint(self.state.job_id)
+					.await
+				{
+					crate::ops::files::copy::resumable_download::cleanup_staging_from_checkpoint_bytes(
+						&checkpoint_bytes,
+					)
+					.await;
+				}
 				let _ = self
 					.state
 					.checkpoint_handler

@@ -1978,6 +1978,15 @@ impl JobManager {
 			}
 
 			if !db_status.is_terminal() {
+				if let Ok(Some(cp)) = checkpoint::Entity::find_by_id(job_id.to_string())
+					.one(self.db.conn())
+					.await
+				{
+					crate::ops::files::copy::resumable_download::cleanup_staging_from_checkpoint_bytes(
+						&cp.checkpoint_data,
+					)
+					.await;
+				}
 				self.db
 					.update_status_and_progress(job_id, JobStatus::Cancelled, None, None)
 					.await?;

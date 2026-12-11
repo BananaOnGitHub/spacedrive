@@ -430,7 +430,7 @@ impl RemoteTransferStrategy {
 		}
 	}
 
-	/// Execute a PULL operation (remote -> local)
+	/// Execute a PULL operation (remote -> local) using identity-bound resumable downloads.
 	async fn execute_pull<'a>(
 		&self,
 		ctx: &JobContext<'a>,
@@ -439,13 +439,36 @@ impl RemoteTransferStrategy {
 		verify_checksum: bool,
 		progress_callback: Option<&ProgressCallback<'a>>,
 	) -> Result<u64> {
-		let (source_device_slug, source_path) = source
-			.as_physical()
-			.ok_or_else(|| anyhow::anyhow!("Source must be a physical path for PULL operation"))?;
-
 		let local_dest_path = destination
 			.as_local_path()
 			.ok_or_else(|| anyhow::anyhow!("Destination must be local path for PULL operation"))?;
+		super::resumable_download::execute_resumable_pull(
+			ctx,
+			0,
+			source,
+			local_dest_path,
+			false,
+			true,
+			verify_checksum,
+			progress_callback,
+			true,
+		)
+		.await
+	}
+
+	/// Legacy `spacedrive/filetransfer/1` PULL path kept strictly for confirmed
+	/// older peers that reject `spacedrive/download/1`. Non-resumable; requires
+	/// full checksum verification and discards partial files on interruption.
+	pub(crate) async fn execute_pull_legacy_v1<'a>(
+		ctx: &JobContext<'a>,
+		source: &SdPath,
+		local_dest_path: &std::path::Path,
+		verify_checksum: bool,
+		progress_callback: Option<&ProgressCallback<'a>>,
+	) -> Result<u64> {
+		let (source_device_slug, source_path) = source
+			.as_physical()
+			.ok_or_else(|| anyhow::anyhow!("Source must be a physical path for PULL operation"))?;
 
 		let library = ctx.library();
 		let source_device_id = library
@@ -457,29 +480,28 @@ impl RemoteTransferStrategy {
 			))?;
 
 		debug!(
-			"RemoteTransferStrategy PULL: device:{} ({}) -> {}",
+			"RemoteTransferStrategy legacy /1 PULL: device:{} ({}) -> {}",
 			source_device_slug,
 			source_device_id,
 			local_dest_path.display()
 		);
 
-		info!(
-			"Initiating PULL transfer: device:{}:{} -> {}",
-			source_device_slug,
-			source_path.display(),
-			local_dest_path.display()
-		);
-
 		ctx.log(format!(
-			"Initiating PULL transfer: device:{}:{} -> {}",
+			"Initiating legacy /1 PULL transfer: device:{}:{} -> {}",
 			source_device_slug,
 			source_path.display(),
 			local_dest_path.display()
 		));
 
-		let networking = ctx
-			.networking_service()
-			.ok_or_else(|| anyhow::anyhow!("Networking service not available"))?;
+		let networking = match ctx.networking_service() {
+			Some(net) => net,
+			None => ctx
+				.library
+				.core_context()
+				.get_networking()
+				.await
+				.ok_or_else(|| anyhow::anyhow!("Networking service not available"))?,
+		};
 
 		let networking_guard = &*networking;
 
@@ -652,7 +674,13 @@ impl RemoteTransferStrategy {
 		// Receive file chunks
 		loop {
 			let mut msg_type = [0u8; 1];
-			match recv_stream.read_exact(&mut msg_type).await {
+			let read_res = tokio::select! {
+				res = recv_stream.read_exact(&mut msg_type) => res,
+				_ = ctx.wait_interrupt_kind() => {
+					return Err(crate::infra::job::error::JobError::Interrupted.into());
+				}
+			};
+			match read_res {
 				Ok(_) => {}
 				Err(e) => {
 					// Check if this is an expected EOF (connection closed cleanly)
@@ -731,8 +759,9 @@ impl RemoteTransferStrategy {
 							let calculated_hex = calculated.to_hex().to_string();
 
 							if final_checksum.is_empty() {
-								// Warn when checksum verification enabled but no checksum provided
-								ctx.log("Warning: checksum verification enabled but remote did not provide checksum".to_string());
+								return Err(anyhow::anyhow!(
+									"Checksum verification failed: remote /1 peer did not provide final checksum"
+								));
 							} else if calculated_hex != final_checksum {
 								error!(
 									"Final checksum mismatch: expected {}, got {}",

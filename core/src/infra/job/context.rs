@@ -138,6 +138,19 @@ impl<'a> JobContext<'a> {
 		Ok(())
 	}
 
+	/// Non-blockingly inspect whether a pause or cancellation was requested.
+	pub fn check_interrupt_kind(&self) -> Option<sd_task_system::InterruptionKind> {
+		self.interrupter.try_check_interrupt()
+	}
+
+	/// Wait until a pause or cancellation interrupt arrives and return its kind.
+	///
+	/// Polling this consumes the interrupt signal from the task channel, so
+	/// callers inside `select!` must abort the job immediately when this resolves.
+	pub async fn wait_interrupt_kind(&self) -> sd_task_system::InterruptionKind {
+		self.interrupter.await
+	}
+
 	/// Create a checkpoint (job can be resumed from here)
 	pub async fn checkpoint(&self) -> JobResult<()> {
 		self.check_interrupt().await?;

@@ -7,6 +7,7 @@ pub mod job;
 pub mod metadata;
 pub mod output;
 pub mod preflight;
+pub mod resumable_download;
 pub mod routing;
 pub mod strategy;
 

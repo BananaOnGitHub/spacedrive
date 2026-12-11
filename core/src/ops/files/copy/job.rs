@@ -308,7 +308,39 @@ impl JobHandler for FileCopyJob {
 
 		// Calculate actual file count and total size, and collect file metadata
 		let actual_file_count = self.count_total_files().await?;
-		let estimated_total_bytes = self.calculate_total_size(&ctx).await?;
+		let mut estimated_total_bytes = self.calculate_total_size(&ctx).await?;
+		let download_checkpoints = super::resumable_download::load_checkpoints(&ctx).await?;
+
+		let mut resumed_bytes_by_index: HashMap<usize, u64> = HashMap::new();
+		if let Some(ref cps) = download_checkpoints {
+			let mut validated = Vec::new();
+			for (&idx, entry) in &cps.entries {
+				if !self.completed_indices.contains(&idx)
+					&& self.sources.paths.get(idx).is_some_and(|s| !s.is_local())
+				{
+					estimated_total_bytes += entry.expected_len;
+					let entry_clone = entry.clone();
+					let verified = tokio::task::spawn_blocking(move || {
+						if matches!(
+							entry_clone.state,
+							super::resumable_download::DownloadStageState::VerifiedReadyToCommit
+								| super::resumable_download::DownloadStageState::Committed
+						) {
+							entry_clone.expected_len
+						} else {
+							super::resumable_download::validate_partial_prefix_sync(&entry_clone)
+						}
+					})
+					.await
+					.unwrap_or(0);
+					validated.push((idx, verified));
+				}
+			}
+			for (idx, verified) in validated {
+				resumed_bytes_by_index.insert(idx, verified);
+			}
+		}
+		let initial_resumed_bytes: u64 = resumed_bytes_by_index.values().sum();
 
 		// Collect file metadata for queryable list
 		self.collect_file_metadata(&ctx).await?;
@@ -330,7 +362,7 @@ impl JobHandler for FileCopyJob {
 			current_source_path: None,
 			files_copied: 0,
 			total_files: actual_file_count,
-			bytes_copied: 0,
+			bytes_copied: initial_resumed_bytes,
 			total_bytes: estimated_total_bytes,
 			current_operation: "Preparation complete".to_string(),
 			estimated_remaining: None,
@@ -356,7 +388,12 @@ impl JobHandler for FileCopyJob {
 
 		// Process each source using the appropriate strategy
 		for (index, source) in self.sources.paths.iter().enumerate() {
-			ctx.check_interrupt().await?;
+			if let Some(kind) = ctx.check_interrupt_kind() {
+				if matches!(kind, sd_task_system::InterruptionKind::Cancel) {
+					super::resumable_download::cleanup_all_for_job(&ctx).await;
+				}
+				return Err(JobError::Interrupted);
+			}
 
 			// Resolve source path if it's content-based
 			let resolved_source = source.resolve_in_job(&ctx).await.map_err(|e| {
@@ -389,31 +426,37 @@ impl JobHandler for FileCopyJob {
 				continue;
 			}
 
-			// Determine the final destination path for this source
-			let final_destination = if let Some(dest_path) = self.destination.as_local_path() {
-				// Check if destination exists and is a file (common mistake when dragging onto files)
-				if dest_path.exists() && dest_path.is_file() {
+			let is_remote_pull = !resolved_source.is_local() && self.destination.is_local();
+			let resumed_cp = download_checkpoints
+				.as_ref()
+				.and_then(|c| c.entries.get(&index))
+				.filter(|cp| cp.job_id == ctx.id.0 && cp.source_index == index);
+
+			// Determine the final destination path for this source.
+			// When resuming a checkpointed download or copying a single source with
+			// explicit conflict policy onto a target filename, preserve that target.
+			let final_destination = if let Some(cp) = resumed_cp.filter(|_| is_remote_pull) {
+				SdPath::local(cp.destination_path.clone())
+			} else if let Some(dest_path) = self.destination.as_local_path() {
+				if dest_path.exists()
+					&& dest_path.is_file()
+					&& !is_remote_pull
+					&& self.options.conflict_resolution.is_none()
+					&& !self.options.overwrite
+				{
 					// User dropped onto a file - use its parent directory
 					if let Some(parent) = dest_path.parent() {
 						SdPath::local(parent.join(resolved_source.file_name().unwrap_or_default()))
 					} else {
-						// No parent directory (root?), fallback to destination
 						self.destination.clone()
 					}
 				} else if dest_path.is_dir() || self.sources.paths.len() > 1 {
-					// Destination is a directory, OR we have multiple sources
-					// In both cases, join with source filename
 					self.destination
 						.join(resolved_source.file_name().unwrap_or_default())
 				} else {
-					// Single source, destination doesn't exist or is not a file/dir
-					// Use destination as-is (allows renaming: copy file.txt -> newname.txt)
 					self.destination.clone()
 				}
 			} else {
-				// Non-local destination (remote device, Cloud, Content, Sidecar)
-				// For remote destinations, we can't check if path is a directory,
-				// so always join filename to be safe
 				self.destination
 					.join(resolved_source.file_name().unwrap_or_default())
 			};
@@ -455,12 +498,15 @@ impl JobHandler for FileCopyJob {
 			);
 			progress_aggregator.set_error_count(failed_copies.len());
 
-			// Update progress - show files already completed
+			// Update progress - show files already completed plus verified partial bytes
 			let files_completed_count = *progress_aggregator.files_completed.lock().unwrap();
+			let item_resumed = resumed_bytes_by_index.get(&index).copied().unwrap_or(0);
 			let bytes_completed_snapshot = *progress_aggregator
 				.bytes_completed_before_current
 				.lock()
-				.unwrap();
+				.unwrap() + item_resumed;
+			let total_bytes_snapshot =
+				(*progress_aggregator.total_bytes.lock().unwrap()).max(estimated_total_bytes);
 			let (current_rate, current_elapsed) = {
 				let tracker = progress_aggregator.speed_tracker.lock().unwrap();
 				(tracker.current_rate(), Some(tracker.elapsed()))
@@ -477,7 +523,7 @@ impl JobHandler for FileCopyJob {
 				files_copied: files_completed_count,
 				total_files: actual_file_count,
 				bytes_copied: bytes_completed_snapshot,
-				total_bytes: estimated_total_bytes,
+				total_bytes: total_bytes_snapshot,
 				current_operation: progress_aggregator.current_operation.clone(),
 				estimated_remaining: None,
 				preparation_complete: true,
@@ -642,49 +688,74 @@ impl JobHandler for FileCopyJob {
 			}
 
 			// A file already at the destination: skipped, written beside
-			// under a numbered name, or replaced with its previous bytes
-			// kept in the trash so the replacement can be undone.
+			// under a numbered name, or replaced cleanly after verification.
+			// For remote downloads, never trash or overwrite the destination
+			// before verification completes, and recover verified commits idempotently.
+			let resumed_ready_to_commit = is_remote_pull
+				&& resumed_cp.is_some_and(|cp| {
+					matches!(
+						cp.state,
+						super::resumable_download::DownloadStageState::VerifiedReadyToCommit
+							| super::resumable_download::DownloadStageState::Committed
+					)
+				});
 			let mut previous: Option<PathBuf> = None;
-			let final_destination = match (existing.as_ref(), &dest_path, resolution) {
-				(Some(_), Some(dest_path), FileConflictResolution::Skip) => {
-					ctx.log(format!("Skipping existing file: {}", dest_path.display()));
-					self.job_metadata
-						.update_status(&resolved_source, super::metadata::CopyFileStatus::Skipped);
-					progress_aggregator.complete_source();
-					skipped_count += files_in_source;
-					self.completed_indices.push(index);
-					self.persist_job_state_to_db(&ctx).await?;
-					continue;
-				}
-				(Some(_), Some(dest_path), FileConflictResolution::AutoModifyName) => {
-					let unique_dest = self.generate_unique_name(dest_path).await?;
-					SdPath::Physical {
-						device_slug: final_destination
-							.device_slug()
-							.unwrap_or_default()
-							.to_string(),
-						path: unique_dest,
+			let mut deferred_overwrite_target = false;
+			let final_destination = if resumed_ready_to_commit {
+				final_destination
+			} else {
+				match (existing.as_ref(), &dest_path, resolution) {
+					(Some(_), Some(dest_path), FileConflictResolution::Skip) => {
+						ctx.log(format!("Skipping existing file: {}", dest_path.display()));
+						self.job_metadata.update_status(
+							&resolved_source,
+							super::metadata::CopyFileStatus::Skipped,
+						);
+						progress_aggregator.complete_source();
+						skipped_count += files_in_source;
+						self.completed_indices.push(index);
+						self.persist_job_state_to_db(&ctx).await?;
+						continue;
 					}
-				}
-				(Some(_), Some(dest_path), FileConflictResolution::Overwrite) => {
-					match trash::trash(dest_path, volume_manager.as_deref(), ctx.id()).await {
-						Ok(location) => previous = location,
-						Err(error) => {
-							let error = format!("could not set the previous file aside: {error}");
-							failed_copies.push(CopyError {
-								source: source_path.clone().unwrap_or_default(),
-								destination: dest_path.clone(),
-								error: error.clone(),
-							});
-							ctx.add_non_critical_error(format!("{}: {error}", dest_path.display()));
-							self.job_metadata.set_error(&resolved_source, error);
-							self.persist_job_state_to_db(&ctx).await?;
-							continue;
+					(Some(_), Some(dest_path), FileConflictResolution::AutoModifyName) => {
+						let unique_dest = self.generate_unique_name(dest_path).await?;
+						SdPath::Physical {
+							device_slug: final_destination
+								.device_slug()
+								.unwrap_or_default()
+								.to_string(),
+							path: unique_dest,
 						}
 					}
-					final_destination
+					(Some(_), Some(dest_path), FileConflictResolution::Overwrite) => {
+						if is_remote_pull {
+							deferred_overwrite_target = true;
+						} else {
+							match trash::trash(dest_path, volume_manager.as_deref(), ctx.id()).await
+							{
+								Ok(location) => previous = location,
+								Err(error) => {
+									let error =
+										format!("could not set the previous file aside: {error}");
+									failed_copies.push(CopyError {
+										source: source_path.clone().unwrap_or_default(),
+										destination: dest_path.clone(),
+										error: error.clone(),
+									});
+									ctx.add_non_critical_error(format!(
+										"{}: {error}",
+										dest_path.display()
+									));
+									self.job_metadata.set_error(&resolved_source, error);
+									self.persist_job_state_to_db(&ctx).await?;
+									continue;
+								}
+							}
+						}
+						final_destination
+					}
+					_ => final_destination,
 				}
-				_ => final_destination,
 			};
 
 			// A numbered name beside the existing file is not under the held
@@ -694,16 +765,35 @@ impl JobHandler for FileCopyJob {
 				.map(|landing| crate::ops::spaces::events::hold(&[landing]));
 
 			// 2. Execute the strategy with progress callback
-			match strategy
-				.execute(
+			let progress_cb = progress_aggregator.create_callback();
+			let exec_result = if is_remote_pull {
+				let local_dest = final_destination.as_local_path().ok_or_else(|| {
+					JobError::execution("Remote pull target must resolve to a local path")
+				})?;
+				super::resumable_download::execute_resumable_pull(
 					&ctx,
+					index,
 					&resolved_source,
-					&final_destination,
+					local_dest,
+					resolution == FileConflictResolution::Overwrite,
+					self.options.preserve_timestamps,
 					self.options.verify_checksum,
-					Some(&progress_aggregator.create_callback()),
+					Some(&progress_cb),
+					true,
 				)
 				.await
-			{
+			} else {
+				strategy
+					.execute(
+						&ctx,
+						&resolved_source,
+						&final_destination,
+						self.options.verify_checksum,
+						Some(&progress_cb),
+					)
+					.await
+			};
+			match exec_result {
 				Ok(bytes) => {
 					// Mark source as complete (bytes/files already updated by callback)
 					progress_aggregator.complete_source();
@@ -765,7 +855,7 @@ impl JobHandler for FileCopyJob {
 						let subject = tokio::fs::symlink_metadata(landed).await.ok();
 						let source_gone = tokio::fs::symlink_metadata(source_path).await.is_err();
 						let mut effects = Vec::new();
-						if previous.is_some() {
+						if previous.is_some() || deferred_overwrite_target {
 							effects.push(Effect::replaced(
 								landed.to_path_buf(),
 								previous.take(),
@@ -785,10 +875,15 @@ impl JobHandler for FileCopyJob {
 					}
 				}
 				Err(e) => {
-					let is_interrupt = e
+					let already_interrupted = e
 						.downcast_ref::<JobError>()
-						.is_some_and(JobError::is_interrupted)
-						|| ctx.check_interrupt().await.is_err();
+						.is_some_and(JobError::is_interrupted);
+					let polled_kind = if already_interrupted {
+						None
+					} else {
+						ctx.check_interrupt_kind()
+					};
+					let is_interrupt = already_interrupted || polled_kind.is_some();
 
 					// The previous file comes back where it was before we either
 					// pause/cancel or record a failure.
@@ -799,6 +894,10 @@ impl JobHandler for FileCopyJob {
 								dest_path.display()
 							));
 						}
+					}
+
+					if matches!(polled_kind, Some(sd_task_system::InterruptionKind::Cancel)) {
+						super::resumable_download::cleanup_all_for_job(&ctx).await;
 					}
 
 					if is_interrupt {
@@ -866,6 +965,7 @@ impl JobHandler for FileCopyJob {
 
 		// Phase 4: Complete (only reached when no item failed)
 		let final_elapsed = progress_aggregator.speed_tracker.lock().unwrap().elapsed();
+		let final_total_bytes = (*progress_aggregator.total_bytes.lock().unwrap()).max(total_bytes);
 		let final_strategy_metadata = progress_aggregator
 			.strategy_metadata
 			.lock()
@@ -878,7 +978,7 @@ impl JobHandler for FileCopyJob {
 			files_copied: copied_count,
 			total_files: actual_file_count,
 			bytes_copied: total_bytes,
-			total_bytes: estimated_total_bytes,
+			total_bytes: final_total_bytes,
 			current_operation: "Copy operation complete".to_string(),
 			estimated_remaining: Some(Duration::ZERO),
 			preparation_complete: true,
@@ -962,7 +1062,7 @@ struct ProgressAggregator<'a> {
 	current_file_index: usize,
 	total_files: usize,
 	bytes_completed_before_current: Arc<Mutex<u64>>,
-	total_bytes: u64,
+	total_bytes: Arc<Mutex<u64>>,
 	current_file_path: String,
 	current_source_path: Arc<Mutex<Option<SdPath>>>,
 	current_operation: String,
@@ -979,7 +1079,7 @@ impl<'a> ProgressAggregator<'a> {
 			current_file_index: 0,
 			total_files,
 			bytes_completed_before_current: Arc::new(Mutex::new(0)),
-			total_bytes,
+			total_bytes: Arc::new(Mutex::new(total_bytes)),
 			current_file_path: String::new(),
 			current_source_path: Arc::new(Mutex::new(None)),
 			current_operation: String::new(),
@@ -1020,7 +1120,7 @@ impl<'a> ProgressAggregator<'a> {
 		let files_completed = self.files_completed.clone();
 		let total_files = self.total_files;
 		let bytes_before = self.bytes_completed_before_current.clone();
-		let total_bytes = self.total_bytes;
+		let total_bytes = self.total_bytes.clone();
 		let current_file = self.current_file_path.clone();
 		let current_source_path = self.current_source_path.clone();
 		let current_operation = self.current_operation.clone();
@@ -1053,10 +1153,23 @@ impl<'a> ProgressAggregator<'a> {
 				bytes_before_snapshot + bytes_value
 			};
 
+			let total_bytes_snapshot = {
+				let mut total_guard = total_bytes.lock().unwrap();
+				if signal_value != u64::MAX && signal_value > 0 {
+					let candidate = bytes_before_snapshot.saturating_add(signal_value);
+					if candidate > *total_guard {
+						*total_guard = candidate;
+					}
+				} else if signal_value == u64::MAX && bytes_before_snapshot > *total_guard {
+					*total_guard = bytes_before_snapshot;
+				}
+				*total_guard
+			};
+
 			// Update speed tracker and get current rate
 			let mut tracker = speed_tracker.lock().unwrap();
 			let rate = tracker.update(total_bytes_copied);
-			let bytes_remaining = total_bytes.saturating_sub(total_bytes_copied);
+			let bytes_remaining = total_bytes_snapshot.saturating_sub(total_bytes_copied);
 			let estimated_remaining = tracker.calculate_eta(bytes_remaining);
 			let elapsed = tracker.elapsed();
 			drop(tracker);
@@ -1071,7 +1184,7 @@ impl<'a> ProgressAggregator<'a> {
 				files_copied: files_completed_count,
 				total_files,
 				bytes_copied: total_bytes_copied,
-				total_bytes,
+				total_bytes: total_bytes_snapshot,
 				current_operation: current_operation.clone(),
 				estimated_remaining,
 				preparation_complete: true,
@@ -1087,12 +1200,14 @@ impl<'a> ProgressAggregator<'a> {
 					"File completed. Total files: {}/{}, Total bytes: {}",
 					files_completed_count, total_files, total_bytes_copied
 				));
-			} else if total_bytes_copied % (100 * 1024 * 1024) < bytes_value {
+			} else if total_bytes_snapshot > 0
+				&& total_bytes_copied % (100 * 1024 * 1024) < bytes_value
+			{
 				ctx.log(format!(
 					"Progress: {} / {} bytes ({:.1}%), {}/s, ETA: {}",
 					total_bytes_copied,
-					total_bytes,
-					(total_bytes_copied as f64 / total_bytes as f64) * 100.0,
+					total_bytes_snapshot,
+					(total_bytes_copied as f64 / total_bytes_snapshot as f64) * 100.0,
 					format_bytes(rate as u64),
 					estimated_remaining
 						.map(|d| format!("{:.0}s", d.as_secs_f32()))
