@@ -529,7 +529,10 @@ impl RemoteTransferStrategy {
 		));
 
 		// Connect to remote device
-		let node_addr = iroh::EndpointAddr::new(node_id);
+		let node_addr = match crate::service::network::core::configured_relay_url() {
+			Some(url) => iroh::EndpointAddr::new(node_id).with_relay_url(url),
+			None => iroh::EndpointAddr::new(node_id),
+		};
 		let connection = endpoint
 			.connect(node_addr, b"spacedrive/filetransfer/1")
 			.await

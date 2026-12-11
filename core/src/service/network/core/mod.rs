@@ -44,7 +44,7 @@ pub const RELAY_URL_ENV: &str = "SD_RELAY_URL";
 pub const DISABLE_MDNS_ENV: &str = "SD_DISABLE_MDNS";
 
 /// The relay `SD_RELAY_URL` names, if any.
-fn configured_relay_url() -> Option<RelayUrl> {
+pub(crate) fn configured_relay_url() -> Option<RelayUrl> {
 	let value = std::env::var(RELAY_URL_ENV).ok()?;
 	match value.parse::<RelayUrl>() {
 		Ok(url) => Some(url),

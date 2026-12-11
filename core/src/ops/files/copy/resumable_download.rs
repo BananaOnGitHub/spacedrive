@@ -693,7 +693,10 @@ async fn connect_download_alpn(
 	endpoint: &Endpoint,
 	node_id: EndpointId,
 ) -> Result<iroh::endpoint::Connection, ConnectAttemptError> {
-	let addr = EndpointAddr::new(node_id);
+	let addr = match crate::service::network::core::configured_relay_url() {
+		Some(url) => EndpointAddr::new(node_id).with_relay_url(url),
+		None => EndpointAddr::new(node_id),
+	};
 	let connect_res = tokio::select! {
 		res = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(addr.clone(), DOWNLOAD_ALPN)) => res,
 		kind = ctx.wait_interrupt_kind() => {
