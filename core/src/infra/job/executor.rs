@@ -410,10 +410,15 @@ impl<J: JobHandler> JobExecutor<J> {
 						debug!("Job {} paused", self.state.job_id);
 
 						if self.state.should_persist {
-							// Save job state for resume
+							// Save job state and latest progress for resume so displayed progress
+							// never resets to zero while valid partial data survives.
 							use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 							let job_state = rmp_serde::to_vec(&self.job)
 								.map_err(|e| JobError::serialization(format!("{}", e)))?;
+							let latest_progress = self.state.latest_progress.lock().await.clone();
+							let progress_bytes = latest_progress
+								.as_ref()
+								.and_then(|p| rmp_serde::to_vec(p).ok());
 
 							info!(
 								"PAUSE_STATE_SAVE: Job {} serialized {} bytes of state for pause",
@@ -426,6 +431,9 @@ impl<J: JobHandler> JobExecutor<J> {
 								state: Set(job_state.clone()),
 								..Default::default()
 							};
+							if let Some(bytes) = progress_bytes {
+								job_model.progress_data = Set(Some(bytes));
+							}
 
 							match job_model.update(self.state.job_db.conn()).await {
 								Ok(_) => {

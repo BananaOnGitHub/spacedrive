@@ -257,21 +257,7 @@ pub async fn execute_resumable_pull<'a>(
 		})?;
 
 	let mut checkpoints = load_checkpoints(ctx).await?.unwrap_or_default();
-
-	// Resolve final destination path once, preserving any existing checkpoint's
-	// resolved target across restarts/renames.
-	let final_dest_path = if let Some(existing_cp) = checkpoints.entries.get(&source_index) {
-		if existing_cp.job_id == ctx.id.0
-			&& existing_cp.source_index == source_index
-			&& existing_cp.source_device_id == source_device_id
-		{
-			existing_cp.destination_path.clone()
-		} else {
-			resolve_dest_file_path(dest_path_input, source_path).await?
-		}
-	} else {
-		resolve_dest_file_path(dest_path_input, source_path).await?
-	};
+	let final_dest_path = resolve_dest_file_path(dest_path_input, source_path).await?;
 
 	// Validate checkpoint ownership before trusting anything stored inside.
 	if let Some(existing_cp) = checkpoints.entries.get(&source_index).cloned() {

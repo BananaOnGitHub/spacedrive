@@ -433,11 +433,7 @@ impl JobHandler for FileCopyJob {
 				.filter(|cp| cp.job_id == ctx.id.0 && cp.source_index == index);
 
 			// Determine the final destination path for this source.
-			// When resuming a checkpointed download or copying a single source with
-			// explicit conflict policy onto a target filename, preserve that target.
-			let final_destination = if let Some(cp) = resumed_cp.filter(|_| is_remote_pull) {
-				SdPath::local(cp.destination_path.clone())
-			} else if let Some(dest_path) = self.destination.as_local_path() {
+			let computed_destination = if let Some(dest_path) = self.destination.as_local_path() {
 				if dest_path.exists()
 					&& dest_path.is_file()
 					&& !is_remote_pull
@@ -459,6 +455,26 @@ impl JobHandler for FileCopyJob {
 			} else {
 				self.destination
 					.join(resolved_source.file_name().unwrap_or_default())
+			};
+
+			// Only keep a checkpoint's AutoModifyName target path if it still stays in the
+			// computed destination parent; otherwise keep `computed_destination` so mismatched
+			// checkpoints are caught and rejected cleanly.
+			let final_destination = if let Some(cp) = resumed_cp.filter(|_| is_remote_pull) {
+				let allow_auto_rename = matches!(
+					self.options.conflict_resolution,
+					Some(FileConflictResolution::AutoModifyName)
+				) && computed_destination
+					.as_local_path()
+					.and_then(|p| p.parent())
+					.is_some_and(|parent| cp.destination_path.parent() == Some(parent));
+				if allow_auto_rename {
+					SdPath::local(cp.destination_path.clone())
+				} else {
+					computed_destination
+				}
+			} else {
+				computed_destination
 			};
 
 			ctx.log(format!(
@@ -923,11 +939,7 @@ impl JobHandler for FileCopyJob {
 
 			// Persist after every file so UI can show real-time checkbox updates
 			self.persist_job_state_to_db(&ctx).await?;
-
-			// Checkpoint every 20 files to save job state to disk
-			if copied_count % 20 == 0 {
-				ctx.checkpoint().await?;
-			}
+			ctx.check_interrupt().await?;
 		}
 
 		ctx.check_interrupt().await?;

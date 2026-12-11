@@ -1884,7 +1884,30 @@ impl JobManager {
 			));
 		}
 
-		// Update database
+		// Update database after executor finishes persisting paused job state.
+		let (persistence_rx, paused_progress) = {
+			let mut running_jobs = self.running_jobs.write().await;
+			if let Some(running_job) = running_jobs.get_mut(&job_id) {
+				let rx = running_job.persistence_complete_rx.take();
+				let lp = running_job.latest_progress.clone();
+				drop(running_jobs);
+				let progress = lp.lock().await.clone();
+				(rx, progress)
+			} else {
+				(None, None)
+			}
+		};
+		if let Some(rx) = persistence_rx {
+			let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), rx).await;
+		}
+		let paused_progress = if paused_progress.is_some() {
+			paused_progress
+		} else if let Some(rj) = self.running_jobs.read().await.get(&job_id) {
+			rj.latest_progress.lock().await.clone()
+		} else {
+			None
+		};
+
 		use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 		let mut job_model = database::jobs::ActiveModel {
 			id: Set(job_id.to_string()),
@@ -1892,7 +1915,17 @@ impl JobManager {
 			paused_at: Set(Some(Utc::now())),
 			..Default::default()
 		};
+		if let Some(progress_bytes) = paused_progress
+			.as_ref()
+			.and_then(|p| rmp_serde::to_vec(p).ok())
+		{
+			job_model.progress_data = Set(Some(progress_bytes));
+		}
 		job_model.update(self.db.conn()).await?;
+
+		// Paused executor tasks exit immediately after saving state, so remove the stale handle
+		// so subsequent resume_job or cancel_job calls operate from persisted database state.
+		self.running_jobs.write().await.remove(&job_id);
 
 		// Emit pause event
 		self.context.events.emit(Event::JobPaused {
@@ -2021,11 +2054,11 @@ impl JobManager {
 
 	/// Resume a paused job
 	pub async fn resume_job(&self, job_id: JobId) -> JobResult<()> {
-		// First check if job exists in running jobs
-		let job_info = {
-			let running_jobs = self.running_jobs.read().await;
-			if let Some(running_job) = running_jobs.get(&job_id) {
-				// Check if job is paused
+		// If an exiting paused handle is still tracked in memory, wait for its state flush and detach it
+		// before re-dispatching from database.
+		let stale_persistence_rx = {
+			let mut running_jobs = self.running_jobs.write().await;
+			if let Some(running_job) = running_jobs.get_mut(&job_id) {
 				let current_status = running_job.handle.status();
 				if current_status != JobStatus::Paused {
 					return Err(JobError::invalid_state(&format!(
@@ -2033,45 +2066,42 @@ impl JobManager {
 						current_status
 					)));
 				}
-				None // Job is already in memory, just needs status update
+				running_job.persistence_complete_rx.take()
 			} else {
-				// Job might be in database but not in memory
-				drop(running_jobs);
-
-				// Load job from database
-				let job_record = database::jobs::Entity::find_by_id(job_id.to_string())
-					.one(self.db.conn())
-					.await?
-					.ok_or_else(|| JobError::NotFound(format!("Job {} not found", job_id)))?;
-
-				// Check if job is paused
-				if job_record.status != JobStatus::Paused.to_string() {
-					return Err(JobError::invalid_state(&format!(
-						"Cannot resume job in {} state",
-						job_record.status
-					)));
-				}
-
-				// Deserialize action context from database if available
-				let action_context = if let Some(context_data) = &job_record.action_context {
-					rmp_serde::from_slice::<crate::infra::action::context::ActionContext>(
-						context_data,
-					)
-					.ok()
-				} else {
-					None
-				};
-
-				Some((
-					job_record.name.clone(),
-					job_record.state.clone(),
-					action_context,
-				))
+				None
 			}
 		};
+		if let Some(rx) = stale_persistence_rx {
+			let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), rx).await;
+		}
+		self.running_jobs.write().await.remove(&job_id);
 
-		// If job was not in memory, recreate and dispatch it
-		if let Some((job_name, job_state, action_context)) = job_info {
+		// Load job from database
+		let job_record = database::jobs::Entity::find_by_id(job_id.to_string())
+			.one(self.db.conn())
+			.await?
+			.ok_or_else(|| JobError::NotFound(format!("Job {} not found", job_id)))?;
+
+		if job_record.status != JobStatus::Paused.to_string() {
+			return Err(JobError::invalid_state(&format!(
+				"Cannot resume job in {} state",
+				job_record.status
+			)));
+		}
+
+		// Deserialize action context from database if available
+		let action_context = if let Some(context_data) = &job_record.action_context {
+			rmp_serde::from_slice::<crate::infra::action::context::ActionContext>(context_data).ok()
+		} else {
+			None
+		};
+
+		let (job_name, job_state, action_context) = (
+			job_record.name.clone(),
+			job_record.state.clone(),
+			action_context,
+		);
+		{
 			// Deserialize job from binary data
 			info!(
 				"RESUME_STATE_LOAD: Job {} loading {} bytes of state from database (manual resume)",
@@ -2319,41 +2349,6 @@ impl JobManager {
 			});
 
 			info!("Job {} resumed from database", job_id);
-		} else {
-			// Job is already in memory, just update status
-			let device_id = self
-				.context
-				.device_manager
-				.device_id()
-				.unwrap_or_else(|_| uuid::Uuid::nil());
-			let mut running_jobs = self.running_jobs.write().await;
-			if let Some(running_job) = running_jobs.get_mut(&job_id) {
-				// Update status to Running
-				running_job
-					.status_tx
-					.send(JobStatus::Running)
-					.map_err(|e| {
-						JobError::Other(format!("Failed to update status: {}", e).into())
-					})?;
-
-				// Update database
-				use sea_orm::{ActiveModelTrait, ActiveValue::Set};
-				let mut job_model = database::jobs::ActiveModel {
-					id: Set(job_id.to_string()),
-					status: Set(JobStatus::Running.to_string()),
-					paused_at: Set(None),
-					..Default::default()
-				};
-				job_model.update(self.db.conn()).await?;
-
-				// Emit resume event
-				self.context.events.emit(Event::JobResumed {
-					job_id: job_id.to_string(),
-					device_id,
-				});
-
-				info!("Job {} resumed", job_id);
-			}
 		}
 
 		Ok(())
