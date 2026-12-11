@@ -36,11 +36,21 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Phase 1.1 reliable resumable peer downloads (December 11, branch
+`feat/phase1-1-resumable-downloads`, implementation `bb5c74c55`). Provisionally
+complete on Linux: fixed the false-success interrupted job bug, implemented
+`spacedrive/download/1` with `FileCopyDownloadCheckpoints` and atomic
+commit recovery, passed all 18 regression scenarios and scoped baseline
+suites, and verified 256 MiB `SIGKILL` recovery (`resumed_offset=2097152`)
+plus explicit cancellation across two isolated `sd-daemon` instances. Windows
+and iOS native validation remain pending before cross-platform acceptance. Full
+evidence is in `development/PHASE1_1_HANDOFF.md`.
+
 Phase 0.1 peer transfer baseline (December 11). Scoped Linux builds and
 focused tests ran; the local two-node demo exposed a restart case reporting an
-interrupted pull as completed without a destination. Phase 1.1 remains design
-only, with Windows and iOS validation outstanding. Evidence and next tests are
-in `development/PHASE0_1_HANDOFF.md`.
+interrupted pull as completed without a destination, which Phase 1.1
+reproduced and resolved. Evidence and prior baseline notes remain in
+`development/PHASE0_1_HANDOFF.md`.
 
 gpui client fresh start (Capy FAN-16758, December 4). The Photos prototype
 moved to `archive/native-photos` (reference only, never built). `apps/native`
