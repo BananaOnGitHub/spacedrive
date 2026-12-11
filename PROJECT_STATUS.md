@@ -36,6 +36,12 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Phase 0.1 peer transfer baseline (December 11). Scoped Linux builds and
+focused tests ran; the local two-node demo exposed a restart case reporting an
+interrupted pull as completed without a destination. Phase 1.1 remains design
+only, with Windows and iOS validation outstanding. Evidence and next tests are
+in `development/PHASE0_1_HANDOFF.md`.
+
 gpui client fresh start (Capy FAN-16758, December 4). The Photos prototype
 moved to `archive/native-photos` (reference only, never built). `apps/native`
 is now a skeleton for parallel work: theme, UI kit with a gallery, platform,
