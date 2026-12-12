@@ -373,6 +373,9 @@ def main() -> int:
             "copy_method": "Auto",
             "on_conflict": None,
         }
+        jobs_db = find_jobs_db(base_dir, INST_B, lib_b_id)
+        with sqlite3.connect(f"file:{jobs_db}?mode=ro", uri=True) as conn:
+            copy_jobs_before = {row[0] for row in conn.execute("SELECT id FROM jobs WHERE name = 'file_copy'")}
         job1 = cli_json(
             args.cli_bin,
             base_dir,
@@ -383,7 +386,6 @@ def main() -> int:
         job1_id = job1.get("id") or job1.get("job_id")
         if not job1_id:
             raise RuntimeError(f"Expected job receipt id in files.copy output, got: {job1!r}")
-        jobs_db = find_jobs_db(base_dir, INST_B, lib_b_id)
         sdpart1 = dst_dir / f".sd-dl-{job1_id.replace('-', '')}-0.sdpart"
 
         deadline = time.time() + 30.0
@@ -440,10 +442,15 @@ def main() -> int:
         dst_entries = [p.name for p in dst_dir.iterdir()]
         assert dst_entries == ["payload_large.bin"], f"Unexpected staging or extra files left behind: {dst_entries}"
         assert not has_persisted_checkpoint(jobs_db, job1_id), "Checkpoint row must be cleaned on completion"
+        with sqlite3.connect(f"file:{jobs_db}?mode=ro", uri=True) as conn:
+            copy_jobs_after = {row[0] for row in conn.execute("SELECT id FROM jobs WHERE name = 'file_copy'")}
+        assert copy_jobs_after - copy_jobs_before == {job1_id}, (
+            f"Unexpected copy job rows after recovery: {copy_jobs_after - copy_jobs_before}"
+        )
         print(
             f"   Verified recovery: original job_id={job1_id}, status={final1['status']}, "
             f"progress={final1['progress']}, resumed_offset={resumed_offset} bytes, "
-            f"sha256_match=True, dest_files={dst_entries}"
+            f"sha256_match=True, dest_files={dst_entries}, new_copy_jobs=1"
         )
 
         print("6. Repeating with explicit cancellation mid-transfer...")

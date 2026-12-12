@@ -36,6 +36,13 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Phase 1.2.0 lifecycle reconciliation (December 12, branch
+`feat/phase1-2-recursive-downloads`, reconciliation `1dd0545e0`). Requested
+Linux suites passed and an initial two-node restart resumed successfully, but
+a repeat failed when the restarted receiver timed out connecting to its peer.
+This intermittent recovery issue remains open. Recursive downloads are not in
+scope. Native Windows and iOS validation remains pending.
+
 Phase 1.1 reliable resumable peer downloads (December 11, branch
 `feat/phase1-1-resumable-downloads`, implementation `bb5c74c55`). Provisionally
 complete on Linux: fixed the false-success interrupted job bug, implemented
