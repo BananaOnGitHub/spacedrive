@@ -36,6 +36,18 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Phase 1.2.2 remote enumeration architecture (December 12, branch
+`feat/phase1-2-recursive-downloads`). Documentation-only investigation is
+complete in `development/PHASE1_2_2_HANDOFF.md`. Browser and mount listings
+read catalogs; grant-backed HTTP listing is live but its current pagination
+is not a bounded transfer-planning contract. Recommend reusing grants and
+contained directory handles for paged owner-side reads, with traversal and
+future persistence on the planner. Source generations are not filesystem
+snapshots. Grant-scoped payload authorization and native Windows/iOS
+validation remain open gates. Benchmark deliverables are committed in
+`c9500468b`; housekeeping clarification is in `ad0ee4b49`. Measurements are
+unchanged. No production changes or Phase 1.2.3 work is included.
+
 Phase 1.2.1 transfer baseline (December 12, branch
 `feat/phase1-2-recursive-downloads`). Release-build same-host Linux/WSL2
 measurements completed with 51 verified transfers, including three interrupted
