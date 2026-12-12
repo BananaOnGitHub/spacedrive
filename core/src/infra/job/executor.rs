@@ -157,6 +157,7 @@ async fn write_job_status(
 	match status {
 		super::types::JobStatus::Running => {
 			job.started_at = Set(Some(Utc::now()));
+			job.paused_at = Set(None);
 		}
 		super::types::JobStatus::Paused => {
 			job.paused_at = Set(Some(Utc::now()));

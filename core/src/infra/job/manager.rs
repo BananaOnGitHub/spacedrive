@@ -699,15 +699,15 @@ impl JobManager {
 				// Ignore errors if no one is listening
 				let _ = broadcast_tx_clone.send(progress.clone());
 
-				// Database persistence (only for non-ephemeral jobs)
-				if should_persist {
-					if last_db_update.elapsed() >= DB_UPDATE_INTERVAL {
-						if let Err(e) = job_db_clone.update_progress(job_id_clone, &progress).await
-						{
-							debug!("Failed to persist job progress to database: {}", e);
-						}
-						last_db_update = std::time::Instant::now();
+				// Avoid unnecessary writes after a terminal status.
+				if should_persist
+					&& !status_rx_for_progress.borrow().is_terminal()
+					&& last_db_update.elapsed() >= DB_UPDATE_INTERVAL
+				{
+					if let Err(e) = job_db_clone.update_progress(job_id_clone, &progress).await {
+						debug!("Failed to persist job progress to database: {}", e);
 					}
+					last_db_update = std::time::Instant::now();
 				}
 
 				// Event emission (for both persistent and volume indexing jobs)
@@ -1526,7 +1526,9 @@ impl JobManager {
 								let _ = broadcast_tx_clone.send(progress.clone());
 
 								// Persist progress to database with throttling
-								if last_db_update.elapsed() >= DB_UPDATE_INTERVAL {
+								if !status_rx_for_progress.borrow().is_terminal()
+									&& last_db_update.elapsed() >= DB_UPDATE_INTERVAL
+								{
 									if let Err(e) =
 										job_db_clone.update_progress(job_id_clone, &progress).await
 									{
