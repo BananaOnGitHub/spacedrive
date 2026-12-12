@@ -36,6 +36,16 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Phase 1.2.1 transfer baseline (December 12, branch
+`feat/phase1-2-recursive-downloads`). Release-build same-host Linux/WSL2
+measurements completed with 51 verified transfers, including three interrupted
+resumes. The benchmark and evidence are in `development/transfer_benchmark.py`
+and `development/PHASE1_2_1_HANDOFF.md`. Exact hash-phase costs and the payload
+route were not isolated; unverified legacy comparison is unavailable because
+the current receiver forces verification on fallback. No recursive transfer
+work or production optimization is included. Native Windows and iOS
+validation remains pending.
+
 Phase 1.2.0a restart recovery window (December 12, branch
 `feat/phase1-2-recursive-downloads`). Confirmed and fixed the intermittent
 restart reconnect failure: a resumed download reached its old 12-second connect
