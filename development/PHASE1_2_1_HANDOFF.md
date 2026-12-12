@@ -2,6 +2,14 @@
 
 ## Outcome and scope
 
+Benchmark deliverables were committed as
+`c9500468b` (`Record peer download performance baseline`). All seven intended
+files, including the project register, are in that commit. The recorded
+`git_dirty: true` describes collection before those benchmark files were
+committed, not uncommitted production changes. The Phase 1.2.2 housekeeping
+check found a clean working tree and no missing benchmark deliverables.
+Recorded measurements are unchanged by this clarification.
+
 The release-build baseline is complete for the workloads below. This is a
 same-host Linux/WSL2 measurement, not a WAN, native Windows, or iOS prediction.
 No production code, protocol, recursive transfer implementation, dependencies,
