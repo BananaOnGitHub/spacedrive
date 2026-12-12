@@ -1345,6 +1345,170 @@ async fn t07_t18_forced_receiver_termination_and_restart_resumes_nonzero() {
 }
 
 #[tokio::test]
+async fn t19_resumed_download_survives_delayed_peer_availability() {
+	let _guard = serial_guard().await;
+	let relay = LocalRelay::start().await;
+	let mut receiver = ReceiverNode::start(&relay.url).await;
+	let mut sender = TestRemotePeer::new(
+		"sender-t19",
+		relay.url.clone(),
+		PeerProtocolMode::ResumableDownload,
+	)
+	.await;
+	sender
+		.pair_with_receiver(receiver.core(), receiver.library_id)
+		.await;
+
+	let data = deterministic_bytes(5 * 1024 * 1024, 0xC7);
+	let src = sender.write_file("delayed_peer.bin", &data);
+	let dest = receiver.dest_dir.join("delayed_peer.bin");
+
+	let recorder = Arc::new(HookRecorder::new(2 * 1024 * 1024));
+	*recorder.abort_on.lock().unwrap() = Some(AbortTarget::ChunkPersistedMin);
+	let job_id = dispatch_observed_pull(&receiver, &sender, &src, &dest, None, recorder).await;
+	let aborted = wait_job_terminal(&receiver, job_id, Duration::from_secs(20)).await;
+	assert_eq!(aborted.status, JobStatus::Failed);
+	let partial = staging_partial_path(&dest, job_id, 0);
+	assert!(partial.exists());
+	unregister_download_observer(job_id);
+
+	// The peer stays away across the receiver restart, past the old
+	// single-retry window, then returns with the durable partial intact.
+	sender.stop().await;
+	receiver.simulate_crash_restart(&relay.url, job_id).await;
+	tokio::time::sleep(Duration::from_secs(15)).await;
+
+	let lib = receiver.library().await;
+	let waiting = lib
+		.jobs()
+		.get_job_info(job_id.into())
+		.await
+		.expect("get_job_info")
+		.expect("resumed job present");
+	assert!(
+		!waiting.status.is_terminal(),
+		"resumed job must keep retrying while the peer is temporarily unavailable, got {:?}",
+		waiting.status
+	);
+	assert!(
+		read_checkpoint(&receiver.jobs_db_path(), job_id)
+			.await
+			.is_some(),
+		"checkpoint must survive while the job waits for its peer"
+	);
+
+	sender
+		.start(relay.url.clone(), PeerProtocolMode::ResumableDownload)
+		.await;
+	let final_info = wait_job_terminal(&receiver, job_id, Duration::from_secs(90)).await;
+	assert_eq!(final_info.status, JobStatus::Completed);
+	assert_eq!(
+		blake3::hash(&std::fs::read(&dest).unwrap()),
+		blake3::hash(&data)
+	);
+	assert!(!partial.exists());
+	assert!(
+		sender
+			.offsets()
+			.iter()
+			.any(|offset| *offset >= 2 * 1024 * 1024),
+		"resumed transfer must continue from the durable partial, got {:?}",
+		sender.offsets()
+	);
+
+	sender.stop().await;
+	receiver.shutdown_core().await;
+	relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn t20_cancel_while_waiting_for_unavailable_peer() {
+	let _guard = serial_guard().await;
+	let relay = LocalRelay::start().await;
+	let mut receiver = ReceiverNode::start(&relay.url).await;
+	let mut sender = TestRemotePeer::new(
+		"sender-t20",
+		relay.url.clone(),
+		PeerProtocolMode::ResumableDownload,
+	)
+	.await;
+	sender
+		.pair_with_receiver(receiver.core(), receiver.library_id)
+		.await;
+
+	let data = deterministic_bytes(5 * 1024 * 1024, 0xD3);
+	let src = sender.write_file("cancel_wait.bin", &data);
+	let dest = receiver.dest_dir.join("cancel_wait.bin");
+
+	let recorder = Arc::new(HookRecorder::new(2 * 1024 * 1024));
+	*recorder.abort_on.lock().unwrap() = Some(AbortTarget::ChunkPersistedMin);
+	let job_id = dispatch_observed_pull(&receiver, &sender, &src, &dest, None, recorder).await;
+	let aborted = wait_job_terminal(&receiver, job_id, Duration::from_secs(20)).await;
+	assert_eq!(aborted.status, JobStatus::Failed);
+	let partial = staging_partial_path(&dest, job_id, 0);
+	assert!(partial.exists());
+	unregister_download_observer(job_id);
+
+	sender.stop().await;
+	receiver.simulate_crash_restart(&relay.url, job_id).await;
+	wait_job_status(
+		&receiver,
+		job_id,
+		JobStatus::Running,
+		Duration::from_secs(10),
+	)
+	.await;
+
+	// Let the first dial fail so cancellation lands while the resumed job is
+	// waiting to retry an unavailable peer.
+	tokio::time::sleep(Duration::from_secs(6)).await;
+	let lib = receiver.library().await;
+	let waiting = lib
+		.jobs()
+		.get_job_info(job_id.into())
+		.await
+		.expect("get_job_info")
+		.expect("resumed job present");
+	assert!(
+		!waiting.status.is_terminal(),
+		"job must still be waiting for the peer, got {:?}",
+		waiting.status
+	);
+	assert!(partial.exists());
+
+	lib.jobs()
+		.cancel_job(job_id.into())
+		.await
+		.expect("cancel waiting job");
+	let cancelled = wait_job_status(
+		&receiver,
+		job_id,
+		JobStatus::Cancelled,
+		Duration::from_secs(5),
+	)
+	.await;
+	assert_eq!(cancelled.status, JobStatus::Cancelled);
+	assert!(
+		!dest.exists(),
+		"cancelled pull must not publish destination"
+	);
+	assert!(
+		!partial.exists(),
+		"cancellation while waiting must remove .sdpart staging"
+	);
+	assert!(
+		read_checkpoint(&receiver.jobs_db_path(), job_id)
+			.await
+			.is_none(),
+		"cancellation while waiting must delete the checkpoint"
+	);
+
+	sender.stop().await;
+	receiver.shutdown_core().await;
+	relay.shutdown().await;
+}
+
+#[tokio::test]
 async fn t08_corrupted_truncated_oversized_and_mismatched_partial_recovery() {
 	let _guard = serial_guard().await;
 	let relay = LocalRelay::start().await;

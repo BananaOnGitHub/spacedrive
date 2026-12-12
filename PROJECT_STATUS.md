@@ -1,6 +1,6 @@
 # Project Status
 
-> Last updated: 2026-12-04
+> Last updated: 2026-12-12
 > Code baseline: `02d68eb`
 > Branch of record: `main` (fast-forwarded from `sources` on 2026-10-05)
 > Purpose: short-term working context across development sessions while
@@ -36,12 +36,24 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Phase 1.2.0a restart recovery window (December 12, branch
+`feat/phase1-2-recursive-downloads`). Confirmed and fixed the intermittent
+restart reconnect failure: a resumed download reached its old 12-second connect
+budget before the restarted receiver's reconnect policy made its first dial.
+Transient initial connects now retry for one full reconnect first-dial window
+(45 seconds), re-check authorization on every attempt, and stay cancellable.
+Regression coverage holds a peer offline past the old budget and cancels while
+the job waits. Five consecutive two-node SIGKILL/restart runs resumed the
+original job at offset 2,097,152 with matching SHA-256, one destination and one
+new copy row; each cancellation cleaned staging. Scoped Linux suites passed.
+Evidence is in `development/PHASE1_2_0A_HANDOFF.md`. Recursive downloads are
+not in scope. Native Windows and iOS validation remains pending.
+
 Phase 1.2.0 lifecycle reconciliation (December 12, branch
-`feat/phase1-2-recursive-downloads`, reconciliation `1dd0545e0`). Requested
-Linux suites passed and an initial two-node restart resumed successfully, but
-a repeat failed when the restarted receiver timed out connecting to its peer.
-This intermittent recovery issue remains open. Recursive downloads are not in
-scope. Native Windows and iOS validation remains pending.
+`feat/phase1-2-recursive-downloads`, reconciliation `1dd0545e0`). Terminal
+progress persistence, watch fast paths and `paused_at` clearing were
+reconciled from PR #3442; the requested Linux suites passed. The intermittent
+restart timeout above is fixed in Phase 1.2.0a.
 
 Phase 1.1 reliable resumable peer downloads (December 11, branch
 `feat/phase1-1-resumable-downloads`, implementation `bb5c74c55`). Provisionally

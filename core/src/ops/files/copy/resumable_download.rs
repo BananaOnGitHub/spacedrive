@@ -30,7 +30,7 @@ use super::strategy::ProgressCallback;
 use crate::{
 	infra::job::{context::JobContext, error::JobError},
 	service::network::{
-		core::{DOWNLOAD_ALPN, FILE_TRANSFER_ALPN},
+		core::{reconnect, DOWNLOAD_ALPN, FILE_TRANSFER_ALPN},
 		device::DeviceState,
 		protocol::{
 			download::{
@@ -52,7 +52,12 @@ const TRANSIENT_RETRY_DELAYS: [Duration; 3] = [
 	Duration::from_millis(500),
 	Duration::from_secs(1),
 ];
-const MAX_INITIAL_CONNECT_RETRIES: usize = 1;
+
+/// A resumed job can start before the restarted receiver has discovered its
+/// peer. Outlast one full reconnect first-dial window before giving up.
+const INITIAL_CONNECT_BUDGET: Duration =
+	Duration::from_secs(reconnect::DEFER_GRACE.as_secs() + reconnect::CONNECT_TIMEOUT.as_secs());
+const INITIAL_CONNECT_BACKOFF_CAP: Duration = Duration::from_secs(2);
 
 /// Lifecycle phase recorded in durable download staging checkpoints.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -349,6 +354,8 @@ pub async fn execute_resumable_pull<'a>(
 
 	// Negotiate spacedrive/download/1 (with explicit older-peer fallback if rejected on ALPN).
 	let mut retry_idx = 0usize;
+	let mut connect_deadline: Option<tokio::time::Instant> = None;
+	let mut connect_attempts = 0u32;
 	loop {
 		if let Some(kind) = ctx.check_interrupt_kind() {
 			if is_cancel(kind) {
@@ -369,7 +376,11 @@ pub async fn execute_resumable_pull<'a>(
 		}
 
 		let connection = match connect_download_alpn(ctx, &endpoint, node_id).await {
-			Ok(conn) => conn,
+			Ok(conn) => {
+				connect_deadline = None;
+				connect_attempts = 0;
+				conn
+			}
 			Err(ConnectAttemptError::Interrupted(kind)) => {
 				if is_cancel(kind) {
 					remove_entry_and_partial(ctx, &mut checkpoints, source_index).await;
@@ -410,28 +421,30 @@ pub async fn execute_resumable_pull<'a>(
 				.await;
 			}
 			Err(ConnectAttemptError::Transient(err)) => {
-				if retry_idx < MAX_INITIAL_CONNECT_RETRIES {
-					let delay = TRANSIENT_RETRY_DELAYS[retry_idx];
-					retry_idx += 1;
-					ctx.log(format!(
-						"Transient peer connection failure to {} ({}); retrying in {:?}",
-						source_device_id, err, delay
+				let now = tokio::time::Instant::now();
+				let deadline = *connect_deadline.get_or_insert(now + INITIAL_CONNECT_BUDGET);
+				if now >= deadline {
+					return Err(anyhow::anyhow!(
+						"Failed to connect to paired peer {} for download: {}",
+						source_device_id,
+						err
 					));
-					tokio::select! {
-						_ = tokio::time::sleep(delay) => continue,
-						kind = ctx.wait_interrupt_kind() => {
-							if is_cancel(kind) {
-								remove_entry_and_partial(ctx, &mut checkpoints, source_index).await;
-							}
-							return Err(JobError::Interrupted.into());
+				}
+				let delay = initial_connect_retry_delay(connect_attempts).min(deadline - now);
+				connect_attempts += 1;
+				ctx.log(format!(
+					"Peer {} unavailable ({}); retrying in {:?}",
+					source_device_id, err, delay
+				));
+				tokio::select! {
+					_ = tokio::time::sleep(delay) => continue,
+					kind = ctx.wait_interrupt_kind() => {
+						if is_cancel(kind) {
+							remove_entry_and_partial(ctx, &mut checkpoints, source_index).await;
 						}
+						return Err(JobError::Interrupted.into());
 					}
 				}
-				return Err(anyhow::anyhow!(
-					"Failed to connect to paired peer {} for download: {}",
-					source_device_id,
-					err
-				));
 			}
 		};
 
@@ -696,6 +709,11 @@ async fn verify_paired_peer_and_node(
 			device_id
 		)
 	})
+}
+
+fn initial_connect_retry_delay(attempt: u32) -> Duration {
+	let exponent = attempt.min(3);
+	(Duration::from_millis(200) * (1 << exponent)).min(INITIAL_CONNECT_BACKOFF_CAP)
 }
 
 async fn connect_download_alpn(
