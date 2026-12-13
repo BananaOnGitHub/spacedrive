@@ -36,6 +36,16 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Phase 1.2.3a grant-scoped payload authorization design (December 13, branch
+`feat/phase1-2-recursive-downloads`). Source review confirms `sdg_s.` minting
+and verification are wired to existing grant authorization and enumeration.
+The tokens do not identify a recipient, and `spacedrive/download/1` still
+authorizes by pairing. The [architecture handoff](development/PHASE1_2_3A_HANDOFF.md)
+defines owner-side recipient binding, strict file opens, revocation and
+credential-free checkpoint recovery. Next gate: Phase 1.2.3b must prove a
+single grant-required Linux pull over the existing ALPN, including refusal
+of other payload routes for grant-only peers. Phase 1.2.4 remains blocked.
+
 Phase 1.2.3 persistent transfer planning (December 13, branch
 `feat/phase1-2-recursive-downloads`, baseline `a78e2590f`, implementation `dd78276f1`). Implemented durable
 transfer planning in `library.db` across eight non-synced tables created by
@@ -196,12 +206,13 @@ move the store revision, so a current replica carries the same spaces.
 `docs/core/design/spaces.md` is the design. Next: per-space protected
 patterns, then per-file preconditions with authority epochs.
 
-Signed grant tokens and grant assertions (roadmap 1.8, November 27, layer 1 of
-2 landed in #3321). `space_grant`, `grant_revocation` and `grant_issuer`
-tables sit in the assertion half of `data.db` and hold no token or token hash.
-`sdg_s.` tokens are signed with Ed25519, so a replica can check a token it
-never minted. No surface authorizes with them yet. Next: layer 2 wires
-`grants.create`, `grants.revoke` and `authorize` to them.
+Signed grant tokens and grant assertions (roadmap 1.8). #3321 landed the
+assertion tables; #3327 wired `sdg_s.` minting and verification to the
+existing grant operations and authorization; #3343 added signed authority
+epoch retirement. `space_grant`, `grant_revocation` and `grant_issuer` in
+`data.db` hold no token or token hash. The minting library retains the token
+hash in `agent_grant`. Enumeration accepts signed tokens with a local issuance
+row; `spacedrive/download/1` has no grant authorization yet.
 
 Space endpoint (Capy FAN-14843, November 27, landed in #3293, #3301, #3311,
 #3303, #3325 and #3329). `docs/core/design/space-endpoint.md` is the spec. The agent
