@@ -60,6 +60,7 @@ pub struct CoreContext {
 	// Previewed plans kept under handles for browsing; in-memory, never persisted
 	pub plans: Arc<crate::ops::files::plan::PlanHandles>,
 	pub(crate) directory_enumerations: Arc<crate::ops::agent_enumeration::EnumerationSessions>,
+	pub(crate) transfer_plans: Arc<crate::ops::transfer_plans::TransferPlanCoordinator>,
 	// Inference models behind ai.infer, loaded on first use
 	#[cfg(feature = "ai-cloud")]
 	pub ai: Arc<crate::ops::ai::ProviderRegistry>,
@@ -124,6 +125,9 @@ impl CoreContext {
 			plans: Arc::new(crate::ops::files::plan::PlanHandles::default()),
 			directory_enumerations: Arc::new(
 				crate::ops::agent_enumeration::EnumerationSessions::default(),
+			),
+			transfer_plans: Arc::new(
+				crate::ops::transfer_plans::TransferPlanCoordinator::default(),
 			),
 		}
 	}

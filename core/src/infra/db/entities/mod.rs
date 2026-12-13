@@ -25,6 +25,14 @@ pub mod layout;
 pub mod layout_group;
 pub mod layout_item;
 pub mod source;
+pub mod transfer_plan;
+pub mod transfer_plan_attempt;
+pub mod transfer_plan_conflict;
+pub mod transfer_plan_entry;
+pub mod transfer_plan_exclusion;
+pub mod transfer_plan_page;
+pub mod transfer_plan_pending_dir;
+pub mod transfer_plan_root;
 pub mod volume;
 
 // Re-export all entities

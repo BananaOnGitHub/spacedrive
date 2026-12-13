@@ -259,7 +259,7 @@ pub const PEER_GRANT_READS: &[&str] = &[
 
 /// Ops under these prefixes act for a registered client on this device or
 /// manage those clients, so none of them runs for a peer.
-pub const PEER_CLOSED_PREFIXES: &[&str] = &["clients.", "bindings."];
+pub const PEER_CLOSED_PREFIXES: &[&str] = &["clients.", "bindings.", "transfer_plans."];
 
 /// Every op under these prefixes must be listed above. One that is not is
 /// refused, so a new grant or agent op is closed to peers until someone

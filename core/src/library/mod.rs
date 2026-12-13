@@ -471,6 +471,11 @@ impl Library {
 			}
 		}
 
+		self.core_context
+			.transfer_plans
+			.shutdown_library(self.id())
+			.await;
+
 		// Shutdown the job manager, which will pause all running jobs
 		self.jobs.shutdown().await?;
 

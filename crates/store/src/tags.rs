@@ -79,6 +79,11 @@ pub struct AppliedTag {
 	pub icon: Option<String>,
 }
 
+/// Compose `value` to Unicode Normalization Form C (NFC) for portable name comparison.
+pub fn normalize_nfc(value: &str) -> String {
+	value.nfc().collect()
+}
+
 /// Canonical display form of a tag path: segments trimmed, joined with `/`,
 /// the author's casing kept. Empty segments are rejected rather than
 /// collapsed, because `Work//Acme` is more likely a typo than an intent, and

@@ -264,6 +264,8 @@ export type AttachRequestInfo = { device_id: string; name: string; platform: str
  */
 fingerprint: string };
 
+export type AttemptStatus = "in_progress" | "promoting" | "completed" | "invalidated" | "interrupted" | "failed";
+
 /**
  * What an attribute change sets.
  */
@@ -878,6 +880,11 @@ export type BindingSummary = { binding: string; key: string; client_id: string;
  * The client's name, as the owner sees it.
  */
 client: string; actor: string | null; state: BindingState; epoch: number; created_at: string; updated_at: string; entries: EntryInfo[] };
+
+/**
+ * Input to cancel a transfer plan cleanly without corrupting persisted rows.
+ */
+export type CancelTransferPlanInput = { plan_id: string };
 
 export type CaseRule = "lower" | "upper" | "title" | "keep";
 
@@ -1788,6 +1795,12 @@ export type CreateTagOutput = { tag: Tag;
 created: boolean };
 
 /**
+ * Input to create a persistent recursive transfer plan without starting
+ * payload transfers.
+ */
+export type CreateTransferPlanInput = { source_device_id: string; serving_library_id: string; source_id: string; grant: TransferPlanGrantRef; destination_source_id?: string | null; destination_root_path: string; roots: TransferPlanRootInput[]; exclusions?: string[][]; policy?: TransferPlanPolicy };
+
+/**
  * Data volume metrics snapshot
  */
 export type DataVolumeSnapshot = { entries_synced: { [key in string]: number }; entries_by_device: { [key in string]: DeviceMetricsSnapshot }; bytes_sent: number; bytes_received: number; last_sync_per_peer: { [key in string]: string }; last_sync_per_model: { [key in string]: string } };
@@ -2021,6 +2034,20 @@ export type DeleteTargets = { kind: "paths"; paths: SdPath[] } | { kind: "compar
 export type DeleteWhisperModelInput = { model: string };
 
 export type DeleteWhisperModelOutput = { deleted: boolean };
+
+/**
+ * Destination name and collision checking strictness.
+ */
+export type DestinationPlatformProfile = 
+/**
+ * Enforces case-insensitive, Unicode normalization, Windows-reserved,
+ * trailing space/period, and cross-platform invalid character rules.
+ */
+"portable_strict" | 
+/**
+ * Enforces POSIX exact byte collision and `/` + `\0` constraints only.
+ */
+"posix_exact";
 
 /**
  * A device running Spacedrive
@@ -2571,6 +2598,14 @@ export type EnumerateDirectoryInput = { serving_library_id: string; source_id: s
 
 export type EnumerateDirectoryOutput = ({ kind: "page" } & DirectoryPage) | { kind: "closed" } | { kind: "error"; code: EnumerationError };
 
+/**
+ * Input to start, resume, or re-run directory enumeration for a transfer plan.
+ * 
+ * The bearer `token` is kept in memory only for the duration of the RPCs and
+ * is never persisted or written in `Debug` output.
+ */
+export type EnumerateTransferPlanInput = { plan_id: string; token: string; updated_grant?: TransferPlanGrantRef | null; re_enumerate?: boolean };
+
 export type EnumerationCommand = { kind: "open"; source_relative_segments: string[] } | { kind: "next"; cursor: string; page_number: number } | { kind: "close"; cursor: string };
 
 export type EnumerationConsistency = "LiveNonSnapshot";
@@ -2735,6 +2770,13 @@ export type EventSeverity =
  * Error condition
  */
 "error";
+
+/**
+ * Input to exclude a source-relative file or subtree from a transfer plan.
+ */
+export type ExcludeTransferPlanPathInput = { plan_id: string; source_relative_segments: string[]; reason_detail?: string | null };
+
+export type ExclusionReason = "user_excluded" | "symlink_blocked" | "nested_source_boundary" | "filesystem_boundary" | "boundary_unknown" | "special_file_other" | "gone_during_read" | "permission_denied" | "invalid_name_encoding" | "unsupported_name" | "directory_not_found" | "not_directory" | "source_changed" | "io_error" | "boundary_error";
 
 /**
  * How the execution would run.
@@ -3699,6 +3741,11 @@ export type GetTagChildrenInput = {
 tag_id: string | null };
 
 export type GetTagChildrenOutput = { tags: Tag[] };
+
+/**
+ * Fetch a transfer plan summary and its root mappings.
+ */
+export type GetTransferPlanInput = { plan_id: string };
 
 /**
  * Whether Spacedrive reads git state inside an entry.
@@ -5308,6 +5355,48 @@ data_type: string | null;
  */
 include_hidden?: boolean };
 
+/**
+ * Paginated listing of enumeration attempts recorded on a transfer plan.
+ */
+export type ListTransferPlanAttemptsInput = { plan_id: string; plan_pass?: number | null; limit?: number | null; offset?: number | null };
+
+export type ListTransferPlanAttemptsOutput = { attempts: TransferPlanAttemptInfo[]; total: number };
+
+/**
+ * Paginated listing of destination conflicts recorded on a transfer plan.
+ */
+export type ListTransferPlanConflictsInput = { plan_id: string; include_resolved?: boolean; limit?: number | null; offset?: number | null };
+
+export type ListTransferPlanConflictsOutput = { conflicts: TransferPlanConflictInfo[]; total: number };
+
+/**
+ * Paginated listing of planned, conflicted, or excluded entries for a plan.
+ */
+export type ListTransferPlanEntriesInput = { plan_id: string; state?: TransferPlanEntryState | null; root_id?: string | null; limit?: number | null; offset?: number | null };
+
+export type ListTransferPlanEntriesOutput = { entries: TransferPlanEntryInfo[]; total: number };
+
+/**
+ * Paginated listing of exclusions and per-entry enumeration issues on a plan.
+ */
+export type ListTransferPlanExclusionsInput = { plan_id: string; blocking_only?: boolean; limit?: number | null; offset?: number | null };
+
+export type ListTransferPlanExclusionsOutput = { exclusions: TransferPlanExclusionInfo[]; total: number };
+
+/**
+ * Paginated listing of directory traversal queue entries for a transfer plan.
+ */
+export type ListTransferPlanPendingDirsInput = { plan_id: string; status?: PendingDirStatus | null; limit?: number | null; offset?: number | null };
+
+export type ListTransferPlanPendingDirsOutput = { pending_dirs: TransferPlanPendingDirInfo[]; total: number };
+
+/**
+ * Paginated listing of persisted transfer plans in the selected library.
+ */
+export type ListTransferPlansInput = { status?: TransferPlanStatus | null; limit?: number | null; offset?: number | null };
+
+export type ListTransferPlansOutput = { plans: TransferPlanSummary[]; total: number };
+
 export type ListWhisperModelsInput = Record<string, never>;
 
 export type ListWhisperModelsOutput = { models: ModelInfo[]; total_downloaded_size: number; 
@@ -6087,6 +6176,8 @@ export type PathWatcherState = "active" | "inactive" | "unavailable";
  */
 export type PeerActivity = { deviceId: string; deviceName: string; isOnline: boolean; lastSeen: string; entriesReceived: number; bytesReceived: number; bytesSent: number; watermarkLagMs: number | null };
 
+export type PendingDirStatus = "staged" | "pending" | "in_progress" | "completed" | "incomplete" | "excluded" | "stale_prior_pass" | "superseded";
+
 /**
  * Performance and timing metrics
  */
@@ -6734,6 +6825,11 @@ export type RootDecision = {
  * The root as the prompt lists it.
  */
 path: string; verdict: Verdict };
+
+/**
+ * How a selected root relates to other selected roots in the same plan.
+ */
+export type RootDisposition = "active" | "collapsed_duplicate" | "covered_by_ancestor";
 
 /**
  * The most a root lets a client do.
@@ -8494,6 +8590,63 @@ export type TranscriptSegment = {
  */
 id: string; start_ms: number; end_ms: number; text: string };
 
+export type TransferConflictKind = "case_insensitive_collision" | "unicode_normalization_collision" | "windows_reserved_name" | "trailing_space_or_period" | "invalid_destination_char" | "component_too_long" | "file_vs_directory" | "duplicate_destination_path" | "existing_destination_entry";
+
+/**
+ * Conflict resolution policy for transfer planning.
+ */
+export type TransferConflictPolicy = 
+/**
+ * Never silently overwrite, merge, or rename conflicting entries.
+ */
+"block_for_review";
+
+export type TransferPlanAttemptInfo = { id: string; root_id: string; pending_dir_id: string; plan_pass: number; attempt_number: number; directory_relative_segments: string[]; status: AttemptStatus; consistency: EnumerationConsistency; observed_directory_binding: string | null; last_page_number: number | null; pages_persisted: number; entries_observed: number; issues_observed: number; end_of_directory: boolean; incomplete: boolean; error_code: string | null; error_message: string | null; started_at: string; finished_at: string | null };
+
+export type TransferPlanConflictInfo = { id: string; kind: TransferConflictKind; primary_entry_id: string | null; conflicting_entry_id: string | null; destination_relative_segments: string[]; source_relative_primary: string[] | null; source_relative_conflicting: string[] | null; original_name: string; conflicting_name: string | null; resolved: boolean; detail: string };
+
+export type TransferPlanDetail = { summary: TransferPlanSummary; roots: TransferPlanRootInfo[] };
+
+export type TransferPlanEntryInfo = { id: string; root_id: string; attempt_id: string; plan_pass: number; source_relative_segments: string[]; source_name: string; destination_relative_segments: string[]; destination_name: string; kind: TransferPlanEntryKind; size: number; modified_seconds: number | null; modified_nanoseconds: number | null; 
+/**
+ * Ephemeral owner observation hint; never a durable file identity.
+ */
+observed_object_hint: string | null; consistency: EnumerationConsistency; state: TransferPlanEntryState; metadata_changed: boolean };
+
+export type TransferPlanEntryKind = "file" | "directory";
+
+export type TransferPlanEntryState = "staged" | "planned" | "conflicted" | "invalidated" | "superseded" | "excluded";
+
+export type TransferPlanExclusionInfo = { id: string; root_id: string | null; attempt_id: string | null; plan_pass: number; source_relative_segments: string[]; exact_name: string | null; entry_kind: string | null; reason: ExclusionReason; blocks_readiness: boolean; resolved_by_user: boolean; state: string; detail: string | null };
+
+/**
+ * Owner-issued grant metadata persisted for authorization context.
+ * Never carries a bearer token.
+ */
+export type TransferPlanGrantRef = { grant_id: string; space_id?: string | null; expires_at?: string | null; label?: string | null; token_format?: TokenFormat | null };
+
+export type TransferPlanPendingDirInfo = { id: string; root_id: string; directory_relative_segments: string[]; destination_relative_segments: string[]; depth: number; status: PendingDirStatus; plan_pass: number; retry_count: number; active_attempt_id: string | null; completed_attempt_id: string | null; last_directory_binding: string | null; last_error_code: string | null; last_error_message: string | null };
+
+/**
+ * Mapping and traversal policy persisted with a plan.
+ */
+export type TransferPlanPolicy = { destination_profile?: DestinationPlatformProfile; conflict_policy?: TransferConflictPolicy; max_dir_retries?: number; max_concurrent_dirs?: number };
+
+export type TransferPlanRootInfo = { id: string; order_index: number; source_relative_segments: string[]; destination_relative_segments: string[]; disposition: RootDisposition; collapsed_into_root_id: string | null };
+
+/**
+ * Selected source-relative root and its destination prefix mapping.
+ */
+export type TransferPlanRootInput = { source_relative_segments: string[]; destination_relative_segments?: string[] | null };
+
+/**
+ * Lifecycle state of a persisted transfer plan, kept distinct from any future
+ * file-copy job execution state.
+ */
+export type TransferPlanStatus = "created" | "enumerating" | "awaiting_authorization" | "blocked_by_conflict" | "enumeration_incomplete" | "ready_for_execution" | "cancelled" | "failed";
+
+export type TransferPlanSummary = { id: string; status: TransferPlanStatus; source_device_id: string; serving_library_id: string; source_id: string; grant: TransferPlanGrantRef; destination_device_id: string; destination_library_id: string; destination_source_id: string | null; destination_root_path: string; policy: TransferPlanPolicy; consistency: EnumerationConsistency; snapshot_guaranteed: boolean; content_identity_guaranteed: boolean; payload_authorization_ready: boolean; payload_blocker: string | null; current_pass: number; total_roots: number; completed_dirs: number; pending_dirs: number; incomplete_dirs: number; planned_files: number; planned_dirs: number; planned_bytes: number; exclusion_count: number; blocking_exclusion_count: number; conflict_count: number; last_error_code: string | null; last_error_message: string | null; created_at: string; updated_at: string; completed_at: string | null; cancelled_at: string | null };
+
 export type TrashEmptyOutput = { 
 /**
  * Items the journals named that were removed.
@@ -9602,6 +9755,10 @@ export type LibraryAction =
   |  { type: 'tags.delete'; input: DeleteTagInput; output: DeleteTagOutput }
   |  { type: 'tags.unapply'; input: UnapplyTagsInput; output: UnapplyTagsOutput }
   |  { type: 'thumbs.generate'; input: ThumbnailGenerateInput; output: JobReceipt }
+  |  { type: 'transfer_plans.cancel'; input: CancelTransferPlanInput; output: TransferPlanDetail }
+  |  { type: 'transfer_plans.create'; input: CreateTransferPlanInput; output: TransferPlanDetail }
+  |  { type: 'transfer_plans.enumerate'; input: EnumerateTransferPlanInput; output: TransferPlanSummary }
+  |  { type: 'transfer_plans.exclude_path'; input: ExcludeTransferPlanPathInput; output: TransferPlanDetail }
   |  { type: 'volumes.add_cloud'; input: VolumeAddCloudInput; output: VolumeAddCloudOutput }
   |  { type: 'volumes.eject'; input: VolumeEjectInput; output: VolumeEjectOutput }
   |  { type: 'volumes.index'; input: IndexVolumeInput; output: IndexVolumeOutput }
@@ -9735,6 +9892,13 @@ export type LibraryQuery =
   |  { type: 'tags.children'; input: GetTagChildrenInput; output: GetTagChildrenOutput }
   |  { type: 'tags.search'; input: SearchTagsInput; output: SearchTagsOutput }
   |  { type: 'test.ping'; input: PingInput; output: PingOutput }
+  |  { type: 'transfer_plans.get'; input: GetTransferPlanInput; output: TransferPlanDetail }
+  |  { type: 'transfer_plans.list'; input: ListTransferPlansInput; output: ListTransferPlansOutput }
+  |  { type: 'transfer_plans.list_attempts'; input: ListTransferPlanAttemptsInput; output: ListTransferPlanAttemptsOutput }
+  |  { type: 'transfer_plans.list_conflicts'; input: ListTransferPlanConflictsInput; output: ListTransferPlanConflictsOutput }
+  |  { type: 'transfer_plans.list_entries'; input: ListTransferPlanEntriesInput; output: ListTransferPlanEntriesOutput }
+  |  { type: 'transfer_plans.list_exclusions'; input: ListTransferPlanExclusionsInput; output: ListTransferPlanExclusionsOutput }
+  |  { type: 'transfer_plans.list_pending_dirs'; input: ListTransferPlanPendingDirsInput; output: ListTransferPlanPendingDirsOutput }
   |  { type: 'volumes.list'; input: VolumeListQueryInput; output: VolumeListOutput }
 ;
 
@@ -9916,6 +10080,10 @@ export const WIRE_METHODS = {
     'tags.delete': 'action:tags.delete.input',
     'tags.unapply': 'action:tags.unapply.input',
     'thumbs.generate': 'action:thumbs.generate.input',
+    'transfer_plans.cancel': 'action:transfer_plans.cancel.input',
+    'transfer_plans.create': 'action:transfer_plans.create.input',
+    'transfer_plans.enumerate': 'action:transfer_plans.enumerate.input',
+    'transfer_plans.exclude_path': 'action:transfer_plans.exclude_path.input',
     'volumes.add_cloud': 'action:volumes.add_cloud.input',
     'volumes.eject': 'action:volumes.eject.input',
     'volumes.index': 'action:volumes.index.input',
@@ -10049,6 +10217,13 @@ export const WIRE_METHODS = {
     'tags.children': 'query:tags.children',
     'tags.search': 'query:tags.search',
     'test.ping': 'query:test.ping',
+    'transfer_plans.get': 'query:transfer_plans.get',
+    'transfer_plans.list': 'query:transfer_plans.list',
+    'transfer_plans.list_attempts': 'query:transfer_plans.list_attempts',
+    'transfer_plans.list_conflicts': 'query:transfer_plans.list_conflicts',
+    'transfer_plans.list_entries': 'query:transfer_plans.list_entries',
+    'transfer_plans.list_exclusions': 'query:transfer_plans.list_exclusions',
+    'transfer_plans.list_pending_dirs': 'query:transfer_plans.list_pending_dirs',
     'volumes.list': 'query:volumes.list',
   },
 

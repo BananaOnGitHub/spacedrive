@@ -50,6 +50,7 @@ pub mod tags;
 pub mod thumbs;
 pub mod tools;
 pub mod transcription;
+pub mod transfer_plans;
 pub mod volumes;
 pub mod worktree_handoff;
 pub mod worktree_snapshot;

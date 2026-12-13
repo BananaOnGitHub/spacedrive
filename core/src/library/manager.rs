@@ -647,6 +647,7 @@ impl LibraryManager {
 				config.id, e
 			);
 		}
+		crate::ops::transfer_plans::reconcile_on_library_open(&library).await;
 
 		// Initialize sync service if networking is available
 		// If networking isn't ready, sync simply won't be initialized until caller does it explicitly

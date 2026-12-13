@@ -1,7 +1,7 @@
 # Project Status
 
-> Last updated: 2026-12-12
-> Code baseline: `02d68eb`
+> Last updated: 2026-12-13
+> Code baseline: `a78e2590f`
 > Branch of record: `main` (fast-forwarded from `sources` on 2026-10-05)
 > Purpose: short-term working context across development sessions while
 > `.tasks/` is frozen.
@@ -35,6 +35,23 @@ no longer in the checkout. See the register row before restarting that work.
 Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
+
+Phase 1.2.3 persistent transfer planning (December 13, branch
+`feat/phase1-2-recursive-downloads`, baseline `a78e2590f`). Implemented durable
+transfer planning in `library.db` across eight non-synced tables created by
+migration `m20261213_000001_create_transfer_plans`. Plans separate stable UUID
+identity from ephemeral directory cursors, persist accepted pages atomically
+without storing bearer tokens, promote entries in bounded 256-row batches once a
+directory completes, recover interrupted or shutdown runs into
+`awaiting_authorization` on `LibraryManager::open_library` while preserving
+unrelated completed directories, validate portable segment mappings without
+silent renaming or overwrites, convert non-blocking `UnsupportedName`
+enumeration issues under `portable_strict` into explicit conflicts, and block
+peer callers on `transfer_plans.*`. All unit and integration checks, Clippy,
+binary builds, TypeScript generation, agent security suites, and the two-node
+demo passed. No payload transfers or changes to `spacedrive/download/1` are
+included; grant-scoped payload authorization remains the open gate for Phase
+1.2.4. Handoff: `development/PHASE1_2_3_HANDOFF.md`.
 
 Phase 1.2.2a authoritative enumeration (December 12, branch
 `feat/phase1-2-recursive-downloads`). Complete on Linux. Implementation and full

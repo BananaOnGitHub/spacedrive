@@ -124,7 +124,8 @@ pub use space_versions::{
 	Pruned, SnapshotRow, SpaceVersions, StoredBlob, VersionRow, BLOBS_DIR, SPACE_VERSIONS_FILE,
 };
 pub use tags::{
-	normalize_tag_path, slug_for_path, AppliedTag, TagAssertion, TagDefinition, TAG_NAMESPACE,
+	normalize_nfc, normalize_tag_path, slug_for_path, AppliedTag, TagAssertion, TagDefinition,
+	TAG_NAMESPACE,
 };
 pub use vectors::{
 	chunk_spans, chunk_text, fuse, hybrid_search, Chunk, HybridHit, HybridSearch, Origin,
