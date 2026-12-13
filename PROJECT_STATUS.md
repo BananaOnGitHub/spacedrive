@@ -37,7 +37,7 @@ Physical-drive identity remains separate from product recognition and visuals.
 ## Immediate register
 
 Phase 1.2.3 persistent transfer planning (December 13, branch
-`feat/phase1-2-recursive-downloads`, baseline `a78e2590f`). Implemented durable
+`feat/phase1-2-recursive-downloads`, baseline `a78e2590f`, implementation `dd78276f1`). Implemented durable
 transfer planning in `library.db` across eight non-synced tables created by
 migration `m20261213_000001_create_transfer_plans`. Plans separate stable UUID
 identity from ephemeral directory cursors, persist accepted pages atomically
