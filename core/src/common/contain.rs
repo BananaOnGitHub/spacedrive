@@ -172,7 +172,17 @@ impl From<&std::fs::Metadata> for Stat {
 /// are described without following them.
 pub struct Directory(imp::Directory);
 
+pub mod enumeration;
+
 impl Directory {
+	/// Starts a bounded, no-symlink, no-mount-crossing native directory walk.
+	pub fn strict_iterator(
+		root: &Path,
+		relative: &Path,
+	) -> io::Result<enumeration::DirectoryIterator> {
+		enumeration::DirectoryIterator::open(root, relative)
+	}
+
 	/// Opens the directory at `relative` beneath `root`, or the root itself
 	/// when `relative` is empty. Anything other than a directory is
 	/// `NotADirectory`, refused before it is opened.

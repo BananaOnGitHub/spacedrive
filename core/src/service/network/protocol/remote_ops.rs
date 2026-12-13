@@ -249,8 +249,13 @@ pub const PEER_REFUSED: &[&str] = &[
 ];
 
 /// Reads under the guarded prefixes that a peer may make.
-pub const PEER_GRANT_READS: &[&str] =
-	&["agent.stat", "grants.list", "grants.audit", "grants.setup"];
+pub const PEER_GRANT_READS: &[&str] = &[
+	"agent.stat",
+	"agent.enumerate_directory",
+	"grants.list",
+	"grants.audit",
+	"grants.setup",
+];
 
 /// Ops under these prefixes act for a registered client on this device or
 /// manage those clients, so none of them runs for a peer.
@@ -293,6 +298,7 @@ pub fn peer_access(method: &str) -> PeerAccess {
 pub struct RemoteOpsProtocolHandler {
 	context: Arc<CoreContext>,
 	device_registry: Arc<RwLock<DeviceRegistry>>,
+	enumeration_replies: tokio::sync::Semaphore,
 }
 
 impl RemoteOpsProtocolHandler {
@@ -300,6 +306,7 @@ impl RemoteOpsProtocolHandler {
 		Self {
 			context,
 			device_registry,
+			enumeration_replies: tokio::sync::Semaphore::new(8),
 		}
 	}
 
@@ -335,6 +342,9 @@ impl RemoteOpsProtocolHandler {
 		library_id: Option<Uuid>,
 		payload: serde_json::Value,
 	) -> RemoteOpResponse {
+		if op_name(&method) == "agent.enumerate_directory" && library_id.is_none() {
+			return RemoteOpResponse::Err("explicit serving library required".into());
+		}
 		if !self.peer_may_call(device_id, &method).await {
 			tracing::info!(%device_id, method, "remote_ops: refused a call from a paired device");
 			return RemoteOpResponse::Err(format!("{method} is not allowed from a peer"));
@@ -445,14 +455,55 @@ impl super::ProtocolHandler for RemoteOpsProtocolHandler {
 				library_id,
 				payload,
 			} => {
+				let enumeration = op_name(&method) == "agent.enumerate_directory";
+				let closing = enumeration
+					&& payload
+						.get("command")
+						.and_then(|value| value.get("kind"))
+						.and_then(|value| value.as_str())
+						== Some("close");
+				let _reply_slot = if enumeration && !closing {
+					match self.enumeration_replies.try_acquire() {
+						Ok(slot) => Some(slot),
+						Err(_) => {
+							let _ = tokio::time::timeout(
+								std::time::Duration::from_secs(1),
+								write_frame(
+									&mut send,
+									&RemoteOpResponse::Err("enumeration reply limit".into()),
+								),
+							)
+							.await;
+							return;
+						}
+					}
+				} else {
+					None
+				};
 				tracing::info!("remote_ops: {method} from device {device_id}");
-				let response = self
+				let mut response = self
 					.respond_call(device_id, method, library_id, payload)
 					.await;
-				if let Err(err) = write_frame(&mut send, &response).await {
+				if enumeration
+					&& rmp_serde::to_vec(&response).map_or(true, |bytes| bytes.len() > 512 * 1024)
+				{
+					response = RemoteOpResponse::Err("enumeration response limit".into());
+				}
+				let write = async {
+					write_frame(&mut send, &response).await?;
+					send.flush().await?;
+					anyhow::Ok(())
+				};
+				let result = if enumeration {
+					tokio::time::timeout(std::time::Duration::from_secs(30), write)
+						.await
+						.unwrap_or_else(|_| Err(anyhow::anyhow!("enumeration reply timed out")))
+				} else {
+					write.await
+				};
+				if let Err(err) = result {
 					tracing::debug!("remote_ops: response failed: {err}");
 				}
-				let _ = send.flush().await;
 			}
 			RemoteOpRequest::SubscribeLogs { filter } => {
 				tracing::info!("remote_ops: log subscription from device {device_id}");

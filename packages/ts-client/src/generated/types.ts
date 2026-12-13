@@ -2275,6 +2275,8 @@ overlay?: OverlaidRow[];
  */
 awaiting_permission?: boolean };
 
+export type DirectoryPage = { version: number; source_device_id: string; serving_library_id: string; source_id: string; source_relative_segments: string[]; directory_binding: string; entries: EnumerationEntry[]; cursor: string; page_number: number; end_of_directory: boolean; incomplete: boolean; consistency: EnumerationConsistency };
+
 /**
  * Sort options for directory listing
  */
@@ -2484,6 +2486,8 @@ space_id: string;
  */
 reused_space: boolean };
 
+export type EntryIssue = "GoneDuringRead" | "PermissionDenied" | "InvalidNameEncoding" | "UnsupportedName" | "BoundaryUnknown" | "Io";
+
 /**
  * Type of filesystem entry
  */
@@ -2562,6 +2566,20 @@ pending_bytes: number; backend_reachable: boolean;
  * Whether the last snapshot holds everything a restore needs.
  */
 complete: boolean };
+
+export type EnumerateDirectoryInput = { serving_library_id: string; source_id: string; token?: string; command: EnumerationCommand };
+
+export type EnumerateDirectoryOutput = ({ kind: "page" } & DirectoryPage) | { kind: "closed" } | { kind: "error"; code: EnumerationError };
+
+export type EnumerationCommand = { kind: "open"; source_relative_segments: string[] } | { kind: "next"; cursor: string; page_number: number } | { kind: "close"; cursor: string };
+
+export type EnumerationConsistency = "LiveNonSnapshot";
+
+export type EnumerationEntry = { result: "observed"; name: string; entry_type: EnumerationKind; size: number; modified_seconds: number; modified_nanoseconds: number; object_hint: string; traversal: Traversal } | { result: "issue"; name: string | null; code: EntryIssue };
+
+export type EnumerationError = "Unauthorized" | "AccessDenied" | "InvalidRequest" | "InvalidCursor" | "CursorExpired" | "Busy" | "ResourceLimit" | "SourceUnavailable" | "SourceChanged" | "FilesystemBoundary" | "NestedSourceBoundary" | "SymlinkTraversal" | "NotFound" | "NotDirectory" | "Unsupported" | "Cancelled" | "TimedOut" | "Io";
+
+export type EnumerationKind = "File" | "Directory" | "Symlink" | "Other";
 
 /**
  * Error event for tracking recent errors
@@ -8516,6 +8534,8 @@ present: boolean;
  */
 spacedrive_trash: boolean };
 
+export type Traversal = "Allowed" | "SymlinkBlocked" | "NestedSourceBoundary" | "FilesystemBoundary" | "BoundaryUnknown";
+
 export type UnapplyTagsInput = { targets: TagTargets; tag_ids: string[] };
 
 export type UnapplyTagsOutput = { 
@@ -9639,6 +9659,7 @@ export type LibraryQuery =
   |  { type: 'actors.me'; input: ActorsMeInput; output: ActorsMeOutput }
   |  { type: 'adapters.config'; input: GetAdapterConfigInput; output: [AdapterConfigField] }
   |  { type: 'adapters.list'; input: ListAdaptersInput; output: [AdapterInfo] }
+  |  { type: 'agent.enumerate_directory'; input: EnumerateDirectoryInput; output: EnumerateDirectoryOutput }
   |  { type: 'agent.stat'; input: StatInput; output: PathState }
   |  { type: 'ai.providers.list'; input: ListProvidersInput; output: ListProvidersOutput }
   |  { type: 'backup.devices.list'; input: SpaceDevicesInput; output: BackupDevicesOutput }
@@ -9952,6 +9973,7 @@ export const WIRE_METHODS = {
     'actors.me': 'query:actors.me',
     'adapters.config': 'query:adapters.config',
     'adapters.list': 'query:adapters.list',
+    'agent.enumerate_directory': 'query:agent.enumerate_directory',
     'agent.stat': 'query:agent.stat',
     'ai.providers.list': 'query:ai.providers.list',
     'backup.devices.list': 'query:backup.devices.list',

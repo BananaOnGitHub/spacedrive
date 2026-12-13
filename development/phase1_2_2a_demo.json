@@ -1,0 +1,20 @@
+{
+  "platform": "Linux, same-host two-daemon demonstration, debug build",
+  "source_id": "01a26d08-bb57-7cc1-b4fa-4c4791ebb228",
+  "owner_library_id": "a7bd6fa4-8a2d-43b9-8f64-be57b70eac51",
+  "entries": 603,
+  "page_sizes": [
+    256,
+    256,
+    91
+  ],
+  "exact_names_and_types": true,
+  "replay_equal": true,
+  "nested_and_empty": true,
+  "browser_count_before": 1,
+  "browser_count_after": 1,
+  "revoked_page_error": "Unauthorized",
+  "credentials_absent_from_logs": true,
+  "downloads_dispatched": false,
+  "workspace": "/tmp/opencode/sd-enumeration-4htoa67i"
+}

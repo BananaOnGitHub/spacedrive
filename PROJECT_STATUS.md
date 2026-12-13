@@ -36,6 +36,17 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Phase 1.2.2a authoritative enumeration (December 12, branch
+`feat/phase1-2-recursive-downloads`). Complete on Linux. Implementation and full
+scoped regressions pass. The real two-node demo returned 603 exact entries in three
+bounded pages, enforced revocation and left an independent browser replica
+unchanged. Final exact-name tests, Clippy, binary rebuild, type generation and
+the repeated demo pass. Reuses
+owner-issued read grants and remote ops; strict native iteration targets Linux
+with explicit unsupported results elsewhere. No transfer execution, persistent
+planning or Phase 1.2.3 work is included. Handoff:
+`development/PHASE1_2_2A_HANDOFF.md`.
+
 Phase 1.2.2 remote enumeration architecture (December 12, branch
 `feat/phase1-2-recursive-downloads`). Documentation-only investigation is
 complete in `development/PHASE1_2_2_HANDOFF.md`. Browser and mount listings

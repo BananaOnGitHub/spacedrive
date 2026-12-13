@@ -149,6 +149,16 @@ pub async fn authorize_in(
 	.map(|authorized| authorized.scope)
 }
 
+/// Authorize and audit a request in its explicitly named serving library.
+pub(crate) async fn authorize_access_in(
+	context: &CoreContext,
+	library: &Library,
+	access: &Access<'_>,
+) -> Result<Authorized, GrantError> {
+	let grant = verify::verify(context, library.db().conn(), library.id(), access.token).await?;
+	decide_recorded(context, library, &grant, access).await
+}
+
 /// Count an unknown token against its client in every open library.
 ///
 /// The count is best-effort: a write that fails is logged, and the request

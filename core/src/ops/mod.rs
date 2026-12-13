@@ -11,6 +11,7 @@
 pub mod actors;
 pub mod adapters;
 pub mod addressing;
+pub mod agent_enumeration;
 pub mod agent_write;
 pub mod ai;
 pub mod backup;
