@@ -37,25 +37,37 @@ Physical-drive identity remains separate from product recognition and visuals.
 ## Immediate register
 
 Phase 1.2.3b1 owner-side peer data-access policy (December 13, branch
-`feat/phase1-2-recursive-downloads`). Implemented strict `GrantOnly` vs
-`LegacyTrusted` classification on `PeerDataAccessController` bound to paired
-device UUID, canonical Iroh `EndpointId`, and `pairing_incarnation` under
-`KeyManager` persistence. Missing, unreadable, nil-incarnation, or
-mismatched records fail closed to `GrantOnly`; re-pairing mints a new incarnation
-and clears `LegacyTrusted`. Centralized enforcement gates both incoming peer
-reads/writes (`DOWNLOAD_ALPN`, `FILE_TRANSFER_ALPN` PULL/PUSH, `BYTERANGE_ALPN`,
-`SYNC_ALPN`, `JOB_ACTIVITY_ALPN`, `REMOTE_OPS_ALPN`, `FILE_DELETE_ALPN`, and
-`MESSAGING_ALPN` `Library` frames) and outbound automatic egress (`SyncTransport`,
-`PeerSync`, assertion outbox drain, mount auto-sync, `FileSharingService`, remote
+`feat/phase1-2-recursive-downloads`, baseline `dce3154a8`, implementation
+`edef1d9df`). Implemented strict `GrantOnly` vs `LegacyTrusted` classification on
+`PeerDataAccessController` bound to paired device UUID, canonical Iroh
+`EndpointId`, and `pairing_incarnation` under `KeyManager` persistence. Missing,
+unreadable, nil-incarnation, or mismatched records fail closed to `GrantOnly`;
+re-pairing mints a new incarnation and clears `LegacyTrusted`. Centralized
+enforcement gates both incoming peer reads/writes (`DOWNLOAD_ALPN`,
+`FILE_TRANSFER_ALPN` PULL/PUSH, `BYTERANGE_ALPN`, `SYNC_ALPN`,
+`JOB_ACTIVITY_ALPN`, `REMOTE_OPS_ALPN`, `FILE_DELETE_ALPN`, and `MESSAGING_ALPN`
+`Library` frames) and outbound automatic egress (`SyncTransport`, `PeerSync`,
+assertion outbox drain, mount auto-sync, `FileSharingService`, remote
 `files.copy`/`delete`/`rename`, discovery, sync setup, and `JobActivityClient`),
 while leaving pairing/control frames, owner-local operations, and
 `query:agent.enumerate_directory` active under `GrantOnly`. Added
 `network.device.data_access` (owner-local only), `network.device.data_access.get`,
 closed-world route-coverage checks, 20-scenario `peer_data_access_policy_test`,
-and explicit `LegacyTrusted` opt-in across legacy transfer/sync integration
-fixtures. Next gate: Phase 1.2.3b2 grant-scoped single-file payload pull on
-`spacedrive/download/1`. Phase 1.2.4 remains blocked. Handoff:
-`development/PHASE1_2_3B1_HANDOFF.md`.
+explicit `LegacyTrusted` opt-in across legacy transfer/sync integration fixtures,
+and regenerated TypeScript bindings (`generate_typescript_types`). After the final
+code edit, `cargo fmt`, `cargo clippy -p sd-core --lib`,
+`cargo check -p sd-core --tests -p xtask`, 132 core unit tests, and 14 offline
+integration suites (102 tests across `peer_data_access_policy_test`,
+`resumable_download_test`, `native_wire_test`, `transfer_plan_test`,
+`sync_metrics_test`, `signed_grants_test`, `agent_enumeration_test`,
+`rpc_security_test`, `sync_catchup_test`, `sync_backfill_test`,
+`peer_policy_test`, `client_consent_test`, `client_auth_test`, and
+`relay_only_pairing_test`) passed; `typescript_bridge_test` passed 2 non-`bun`
+checks and failed 4 `bun` checks due to missing `bun`, and internet-relay
+multi-process suites were compile-checked (`device_persistence_test` timed out
+earlier waiting for public relay online). Next gate: Phase 1.2.3b2
+grant-scoped single-file payload pull on `spacedrive/download/1`. Phase 1.2.4
+remains blocked. Handoff: `development/PHASE1_2_3B1_HANDOFF.md`.
 
 Phase 1.2.3a grant-scoped payload authorization design (December 13, branch
 `feat/phase1-2-recursive-downloads`). Source review confirms `sdg_s.` minting
