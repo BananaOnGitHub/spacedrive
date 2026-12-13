@@ -21,7 +21,10 @@ use sd_core::{
 		GrantCap,
 	},
 	service::network::{
-		device::{registry::DeviceRegistry, DeviceInfo, DeviceType, PairingType, SessionKeys},
+		device::{
+			registry::DeviceRegistry, DeviceInfo, DeviceType, PairingType, PeerDataAccessMode,
+			SessionKeys,
+		},
 		protocol::remote_ops::{RemoteOpResponse, RemoteOpsProtocolHandler},
 		utils::{identity::NetworkFingerprint, logging::SilentLogger},
 	},
@@ -46,6 +49,9 @@ async fn grant(harness: &IndexingHarness, path: &Path) -> anyhow::Result<String>
 }
 
 fn device_info(device_id: Uuid) -> DeviceInfo {
+	let node_id = iroh::SecretKey::from_bytes(&rand::random::<[u8; 32]>())
+		.public()
+		.to_string();
 	DeviceInfo {
 		device_id,
 		device_name: "Peer".to_string(),
@@ -54,7 +60,7 @@ fn device_info(device_id: Uuid) -> DeviceInfo {
 		os_version: "test".to_string(),
 		app_version: "test".to_string(),
 		network_fingerprint: NetworkFingerprint {
-			node_id: "peer-node-id".to_string(),
+			node_id,
 			public_key_hash: "peer-public-key-hash".to_string(),
 		},
 		last_seen: Utc::now(),
@@ -62,7 +68,12 @@ fn device_info(device_id: Uuid) -> DeviceInfo {
 }
 
 fn refused(response: &RemoteOpResponse) -> bool {
-	matches!(response, RemoteOpResponse::Err(message) if message.contains("not allowed from a peer"))
+	matches!(
+		response,
+		RemoteOpResponse::Err(message)
+			if message.contains("not allowed from a peer")
+				|| message.contains("requires legacy_trusted peer access")
+	)
 }
 
 #[tokio::test]
@@ -79,10 +90,11 @@ async fn peers_cannot_mint_grants_or_write_without_opt_in() -> anyhow::Result<()
 	let context = harness.core.context.clone();
 	let library_id = Some(harness.library.id());
 
-	let registry = DeviceRegistry::new(
+	let registry = DeviceRegistry::new_with_policy(
 		context.device_manager.clone(),
 		context.key_manager.clone(),
 		Arc::new(SilentLogger),
+		context.peer_data_access().clone(),
 	);
 	let persistence = registry.persistence();
 	let peer = Uuid::now_v7();
@@ -156,11 +168,49 @@ async fn peers_cannot_mint_grants_or_write_without_opt_in() -> anyhow::Result<()
 	assert!(refused(&response), "{response:?}");
 	assert!(!persistence.remote_agent_writes_allowed(peer).await?);
 
-	// Reads stay open.
+	// A peer cannot elevate its own data-access mode or call legacy grant/read ops while GrantOnly.
+	let response = handler
+		.respond_call(
+			peer,
+			"action:network.device.data_access.input".into(),
+			None,
+			json!({ "device_id": peer, "mode": "legacy_trusted" }),
+		)
+		.await;
+	assert!(refused(&response), "{response:?}");
+	let response = handler
+		.respond_call(peer, "query:grants.list".into(), library_id, json!({}))
+		.await;
+	assert!(refused(&response), "{response:?}");
+
+	// Opt the peer into LegacyTrusted locally as owner; legacy reads open while
+	// agent writes still require explicit remote_agent_writes opt-in.
+	execute_json_operation_with_context(
+		"action:network.device.data_access.input",
+		None,
+		json!({ "device_id": peer, "mode": PeerDataAccessMode::LegacyTrusted }),
+		&context,
+		Caller::Local,
+		None,
+	)
+	.await
+	.map_err(anyhow::Error::msg)?;
 	let response = handler
 		.respond_call(peer, "query:grants.list".into(), library_id, json!({}))
 		.await;
 	assert!(matches!(response, RemoteOpResponse::Ok(_)), "{response:?}");
+
+	// Without remote_agent_writes opt-in, agent writes still fail even when LegacyTrusted.
+	let response = handler
+		.respond_call(
+			peer,
+			"action:agent.write_file.input".into(),
+			library_id,
+			write("peer.md", "peer"),
+		)
+		.await;
+	assert!(refused(&response), "{response:?}");
+	assert!(!project.join("peer.md").exists());
 
 	// With the opt-in a write lands, recorded as the peer's; minting still
 	// does not.

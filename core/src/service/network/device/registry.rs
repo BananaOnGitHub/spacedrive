@@ -31,6 +31,9 @@ pub struct DeviceRegistry {
 	/// Persistence manager for paired devices
 	persistence: DevicePersistence,
 
+	/// Centralized owner-side data-access policy coordinator
+	policy_controller: Arc<super::PeerDataAccessController>,
+
 	/// Logger for device registry operations
 	logger: Arc<dyn NetworkLogger>,
 
@@ -48,6 +51,17 @@ impl DeviceRegistry {
 		key_manager: Arc<KeyManager>,
 		logger: Arc<dyn NetworkLogger>,
 	) -> Self {
+		let policy_controller = Arc::new(super::PeerDataAccessController::new(key_manager.clone()));
+		Self::new_with_policy(device_manager, key_manager, logger, policy_controller)
+	}
+
+	/// Create a device registry sharing an existing peer data-access controller
+	pub fn new_with_policy(
+		device_manager: Arc<DeviceManager>,
+		key_manager: Arc<KeyManager>,
+		logger: Arc<dyn NetworkLogger>,
+		policy_controller: Arc<super::PeerDataAccessController>,
+	) -> Self {
 		let persistence = DevicePersistence::new(key_manager);
 
 		Self {
@@ -56,10 +70,16 @@ impl DeviceRegistry {
 			node_to_device: HashMap::new(),
 			session_to_device: HashMap::new(),
 			persistence,
+			policy_controller,
 			logger,
 			event_bus: None,
 			library_manager: None,
 		}
+	}
+
+	/// Access the centralized peer data-access policy coordinator
+	pub fn policy_controller(&self) -> &Arc<super::PeerDataAccessController> {
+		&self.policy_controller
 	}
 
 	/// Set the event bus for emitting resource change events
@@ -210,6 +230,9 @@ impl DeviceRegistry {
 		let mut loaded_device_ids = Vec::new();
 
 		for (device_id, persisted_device) in paired_devices {
+			self.policy_controller
+				.sync_from_persisted(&persisted_device);
+
 			// Add device to registry in Paired state
 			let state = DeviceState::Paired {
 				info: persisted_device.device_info.clone(),
@@ -331,6 +354,12 @@ impl DeviceRegistry {
 				NetworkingError::Protocol(format!("Invalid node ID in network fingerprint: {}", e))
 			})?;
 
+		let incarnation = Uuid::new_v4();
+		// Immediately close prior legacy trust and cancel active legacy tokens on re-pair.
+		let _ = self
+			.policy_controller
+			.on_repair_sync(device_id, Some(node_id), incarnation, false);
+
 		// Add node-to-device mapping so device can be found for messaging
 		self.node_to_device.insert(node_id, device_id);
 		self.logger
@@ -371,7 +400,7 @@ impl DeviceRegistry {
 		// Persist the paired device for future reconnection (with relay_url for optimization)
 		if let Err(e) = self
 			.persistence
-			.add_paired_device(
+			.add_paired_device_with_incarnation(
 				device_id,
 				info.clone(),
 				session_keys.clone(),
@@ -379,6 +408,7 @@ impl DeviceRegistry {
 				pairing_type,
 				vouched_by,
 				vouched_at,
+				incarnation,
 			)
 			.await
 		{
@@ -582,6 +612,7 @@ impl DeviceRegistry {
 
 	/// Remove a device from the registry
 	pub fn remove_device(&mut self, device_id: Uuid) -> Result<()> {
+		let _ = self.policy_controller.on_remove_sync(device_id);
 		if let Some(state) = self.devices.remove(&device_id) {
 			// Clean up node-to-device mappings for all states
 			match &state {

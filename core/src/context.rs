@@ -61,6 +61,7 @@ pub struct CoreContext {
 	pub plans: Arc<crate::ops::files::plan::PlanHandles>,
 	pub(crate) directory_enumerations: Arc<crate::ops::agent_enumeration::EnumerationSessions>,
 	pub(crate) transfer_plans: Arc<crate::ops::transfer_plans::TransferPlanCoordinator>,
+	pub(crate) peer_data_access: Arc<crate::service::network::device::PeerDataAccessController>,
 	// Inference models behind ai.infer, loaded on first use
 	#[cfg(feature = "ai-cloud")]
 	pub ai: Arc<crate::ops::ai::ProviderRegistry>,
@@ -96,6 +97,7 @@ impl CoreContext {
 			external_tools.clone(),
 		);
 
+		let key_manager_for_policy = key_manager.clone();
 		Self {
 			events,
 			device_manager,
@@ -129,12 +131,24 @@ impl CoreContext {
 			transfer_plans: Arc::new(
 				crate::ops::transfer_plans::TransferPlanCoordinator::default(),
 			),
+			peer_data_access: Arc::new(
+				crate::service::network::device::PeerDataAccessController::new(
+					key_manager_for_policy,
+				),
+			),
 		}
 	}
 
 	/// Get the volume index
 	pub fn volume_index(&self) -> &Arc<VolumeIndex> {
 		&self.volume_index
+	}
+
+	/// Get the owner-side peer data-access policy controller.
+	pub fn peer_data_access(
+		&self,
+	) -> &Arc<crate::service::network::device::PeerDataAccessController> {
+		&self.peer_data_access
 	}
 
 	/// The file type registry every lookup shares: the built-in types plus

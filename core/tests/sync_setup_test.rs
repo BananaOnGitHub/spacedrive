@@ -93,6 +93,14 @@ async fn alice_sync_setup_scenario() {
 		.await
 		.expect("Alice: Pairing timeout");
 	println!("Alice: Pairing successful!");
+	core.context
+		.peer_data_access()
+		.set_mode(
+			bob_device_id,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
 
 	// Bob's marker says his registry holds Alice too, so the share request
 	// cannot reach him before he trusts her.
@@ -229,10 +237,18 @@ async fn bob_sync_setup_scenario() {
 
 	// Wait for pairing completion
 	println!("Bob: Waiting for pairing to complete...");
-	wait_for_connected_device(&core, Duration::from_secs(30))
+	let alice_id = wait_for_connected_device(&core, Duration::from_secs(30))
 		.await
 		.expect("Bob: Pairing timeout");
 	println!("Bob: Pairing successful!");
+	core.context
+		.peer_data_access()
+		.set_mode(
+			alice_id,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
 	std::fs::write("/tmp/spacedrive-sync-setup-test/bob_paired.txt", "paired").unwrap();
 
 	// Wait for Alice to share her library (ShareLocalLibrary creates it on Bob's side)

@@ -471,6 +471,7 @@ impl ByteRangeProtocolHandler {
 		&self,
 		asks: Vec<TileAsk>,
 		send: &mut W,
+		cancel: &crate::service::network::device::LegacyCancelToken,
 	) -> anyhow::Result<()> {
 		let total = asks.len();
 		let mut answers: FuturesUnordered<_> = asks
@@ -496,7 +497,20 @@ impl ByteRangeProtocolHandler {
 				}
 			})
 			.collect();
-		while let Some((index, (answer, bytes))) = answers.next().await {
+		loop {
+			if cancel.is_cancelled() {
+				anyhow::bail!("legacy peer access revoked during tile transfer");
+			}
+			let next_item = tokio::select! {
+				biased;
+				_ = cancel.cancelled() => {
+					anyhow::bail!("legacy peer access revoked during tile transfer");
+				}
+				item = answers.next() => item,
+			};
+			let Some((index, (answer, bytes))) = next_item else {
+				break;
+			};
 			write_frame(
 				send,
 				&ByteRangeResponse::Tile {
@@ -517,6 +531,7 @@ impl ByteRangeProtocolHandler {
 		after: u64,
 		limit: u32,
 		send: &mut W,
+		cancel: &crate::service::network::device::LegacyCancelToken,
 	) -> anyhow::Result<()> {
 		let registered = self
 			.context
@@ -547,6 +562,9 @@ impl ByteRangeProtocolHandler {
 		)
 		.await?;
 		for row in rows {
+			if cancel.is_cancelled() {
+				anyhow::bail!("legacy peer access revoked during sidecar transfer");
+			}
 			let frame = row.tile.frame;
 			write_frame(
 				send,
@@ -562,9 +580,14 @@ impl ByteRangeProtocolHandler {
 				},
 			)
 			.await?;
-			crate::service::mounts::replication::throttle()
-				.acquire(row.tile.webp.len() as u64)
-				.await;
+			tokio::select! {
+				biased;
+				_ = cancel.cancelled() => {
+					anyhow::bail!("legacy peer access revoked during sidecar throttle");
+				}
+				_ = crate::service::mounts::replication::throttle()
+					.acquire(row.tile.webp.len() as u64) => {}
+			}
 			send.write_all(&row.tile.webp).await?;
 		}
 		Ok(())
@@ -579,6 +602,7 @@ impl ByteRangeProtocolHandler {
 		source_id: Uuid,
 		offset: u64,
 		send: &mut W,
+		cancel: &crate::service::network::device::LegacyCancelToken,
 	) -> anyhow::Result<()> {
 		let cache = self.context.volume_index();
 		let Some(source) = cache.sources().into_iter().find(|s| s.id == source_id) else {
@@ -606,7 +630,7 @@ impl ByteRangeProtocolHandler {
 				.await;
 			}
 		};
-		serve_file_with_identity(send, file, None, false, offset).await
+		serve_file_with_identity(send, file, None, false, offset, cancel).await
 	}
 
 	/// A consistent export of one source's database from `offset`.
@@ -615,6 +639,7 @@ impl ByteRangeProtocolHandler {
 		source_id: Uuid,
 		offset: u64,
 		send: &mut W,
+		cancel: &crate::service::network::device::LegacyCancelToken,
 	) -> anyhow::Result<()> {
 		let cache = self.context.volume_index();
 		if !cache.sources().into_iter().any(|s| s.id == source_id) {
@@ -670,7 +695,9 @@ impl ByteRangeProtocolHandler {
 		}
 
 		let served = match tokio::fs::File::open(&export_path).await {
-			Ok(file) => serve_file_with_identity(send, file, Some(generation), true, offset).await,
+			Ok(file) => {
+				serve_file_with_identity(send, file, Some(generation), true, offset, cancel).await
+			}
 			Err(err) => {
 				write_frame(
 					send,
@@ -687,6 +714,7 @@ impl ByteRangeProtocolHandler {
 		&self,
 		request: ByteRangeRequest,
 		send: &mut W,
+		cancel: &crate::service::network::device::LegacyCancelToken,
 	) -> anyhow::Result<()> {
 		match request {
 			ByteRangeRequest::Stat { path } => {
@@ -743,8 +771,17 @@ impl ByteRangeProtocolHandler {
 				let mut remaining = take;
 				let mut buf = vec![0u8; 256 * 1024];
 				while remaining > 0 {
+					if cancel.is_cancelled() {
+						anyhow::bail!("legacy peer access revoked during read");
+					}
 					let want = remaining.min(buf.len() as u64) as usize;
-					let n = file.read(&mut buf[..want]).await?;
+					let n = tokio::select! {
+						biased;
+						_ = cancel.cancelled() => {
+							anyhow::bail!("legacy peer access revoked during read");
+						}
+						res = file.read(&mut buf[..want]) => res?,
+					};
 					if n == 0 {
 						// The file shrank mid-read; the client sees a short
 						// stream and treats it as a failed request.
@@ -755,12 +792,15 @@ impl ByteRangeProtocolHandler {
 				}
 				Ok(())
 			}
-			ByteRangeRequest::FetchTiles { tiles } => self.serve_tiles(tiles, send).await,
+			ByteRangeRequest::FetchTiles { tiles } => self.serve_tiles(tiles, send, cancel).await,
 			ByteRangeRequest::FetchSidecars {
 				source_id,
 				after,
 				limit,
-			} => self.serve_sidecars(source_id, after, limit, send).await,
+			} => {
+				self.serve_sidecars(source_id, after, limit, send, cancel)
+					.await
+			}
 			ByteRangeRequest::ListSources => {
 				let cache = self.context.volume_index();
 				let mut sources = Vec::new();
@@ -853,16 +893,16 @@ impl ByteRangeProtocolHandler {
 				.await
 			}
 			ByteRangeRequest::FetchSnapshot { source_id } => {
-				self.serve_snapshot(source_id, 0, send).await
+				self.serve_snapshot(source_id, 0, send, cancel).await
 			}
 			ByteRangeRequest::FetchSnapshotFrom { source_id, offset } => {
-				self.serve_snapshot(source_id, offset, send).await
+				self.serve_snapshot(source_id, offset, send, cancel).await
 			}
 			ByteRangeRequest::FetchDatabase { source_id } => {
-				self.serve_database(source_id, 0, send).await
+				self.serve_database(source_id, 0, send, cancel).await
 			}
 			ByteRangeRequest::FetchDatabaseFrom { source_id, offset } => {
-				self.serve_database(source_id, offset, send).await
+				self.serve_database(source_id, offset, send, cancel).await
 			}
 			ByteRangeRequest::DeviceFacts => {
 				let config = match self.context.device_manager.config() {
@@ -938,6 +978,7 @@ async fn serve_file_with_identity<W: AsyncWrite + Send + Unpin>(
 	generation: Option<u64>,
 	database: bool,
 	offset: u64,
+	cancel: &crate::service::network::device::LegacyCancelToken,
 ) -> anyhow::Result<()> {
 	let meta = file.metadata().await?;
 	let len = meta.len();
@@ -1005,16 +1046,30 @@ async fn serve_file_with_identity<W: AsyncWrite + Send + Unpin>(
 	let mut buf = vec![0u8; 256 * 1024];
 	let mut sent = offset;
 	while sent < len {
+		if cancel.is_cancelled() {
+			anyhow::bail!("legacy peer access revoked during artifact stream");
+		}
 		let want = (len - sent).min(buf.len() as u64) as usize;
-		let n = file.read(&mut buf[..want]).await?;
+		let n = tokio::select! {
+			biased;
+			_ = cancel.cancelled() => {
+				anyhow::bail!("legacy peer access revoked during artifact stream");
+			}
+			res = file.read(&mut buf[..want]) => res?,
+		};
 		if n == 0 {
 			// Short reads leave a short stream; the client's declared-length
 			// accounting fails the transfer.
 			break;
 		}
-		crate::service::mounts::replication::throttle()
-			.acquire(n as u64)
-			.await;
+		tokio::select! {
+			biased;
+			_ = cancel.cancelled() => {
+				anyhow::bail!("legacy peer access revoked during artifact throttle");
+			}
+			_ = crate::service::mounts::replication::throttle()
+				.acquire(n as u64) => {}
+		}
 		send.write_all(&buf[..n]).await?;
 		sent += n as u64;
 	}
@@ -1063,19 +1118,27 @@ impl super::ProtocolHandler for ByteRangeProtocolHandler {
 		mut recv: Box<dyn AsyncRead + Send + Unpin>,
 		remote_node_id: EndpointId,
 	) {
-		// Only paired devices are served; the registry is the trust set.
-		let paired = {
+		let policy = {
 			let registry = self.device_registry.read().await;
-			registry.get_device_by_node(remote_node_id).is_some()
+			registry.policy_controller().clone()
 		};
-		if !paired {
-			let _ = write_frame(
-				&mut send,
-				&ByteRangeResponse::Error("device not paired".into()),
-			)
-			.await;
-			return;
-		}
+		let lease = match policy
+			.begin_legacy_operation_for_node(&self.device_registry, remote_node_id)
+			.await
+		{
+			Ok(lease) => lease,
+			Err(err) => {
+				let _ = write_frame(
+					&mut send,
+					&ByteRangeResponse::Error(format!(
+						"unauthorized: legacy_trusted access required: {err}"
+					)),
+				)
+				.await;
+				let _ = send.flush().await;
+				return;
+			}
+		};
 
 		let request: ByteRangeRequest = match read_frame(&mut recv).await {
 			Ok(r) => r,
@@ -1085,7 +1148,7 @@ impl super::ProtocolHandler for ByteRangeProtocolHandler {
 			}
 		};
 
-		if let Err(err) = self.respond(request, &mut send).await {
+		if let Err(err) = self.respond(request, &mut send, lease.cancel_token()).await {
 			tracing::debug!("byterange: response failed: {err}");
 		}
 		let _ = send.flush().await;
@@ -1372,9 +1435,10 @@ mod tests {
 		std::fs::write(&path, &bytes).expect("write");
 		let checksum = *blake3::hash(&bytes).as_bytes();
 
+		let cancel = crate::service::network::device::LegacyCancelToken::new();
 		let mut wire = Vec::new();
 		let file = tokio::fs::File::open(&path).await.expect("open");
-		serve_file_with_identity(&mut wire, file, Some(5), false, 400_000)
+		serve_file_with_identity(&mut wire, file, Some(5), false, 400_000, &cancel)
 			.await
 			.expect("serve");
 		let mut reader = wire.as_slice();
@@ -1394,7 +1458,7 @@ mod tests {
 
 		let mut refused = Vec::new();
 		let file = tokio::fs::File::open(&path).await.expect("open");
-		serve_file_with_identity(&mut refused, file, None, true, 600_001)
+		serve_file_with_identity(&mut refused, file, None, true, 600_001, &cancel)
 			.await
 			.expect("answered");
 		assert!(matches!(

@@ -111,6 +111,17 @@ async fn drain_where(context: &Arc<CoreContext>, force_device: Option<Uuid>) -> 
 			if !due && force_device != Some(row.device_uuid) {
 				continue;
 			}
+			let Ok(_lease) = context
+				.peer_data_access
+				.begin_legacy_operation_for_device(row.device_uuid)
+				.await
+			else {
+				tracing::debug!(
+					device = %row.device_uuid,
+					"skipping automatic assertion outbox egress for non-legacy_trusted peer"
+				);
+				continue;
+			};
 			let payload: serde_json::Value = match serde_json::from_str(&row.payload) {
 				Ok(value) => value,
 				Err(error) => {

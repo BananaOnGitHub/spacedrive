@@ -112,6 +112,14 @@ async fn alice_cross_device_copy_scenario() {
 		.await
 		.expect("Alice: Pairing timeout - Bob not connected");
 	println!("Alice: Bob connected! Device ID: {}", bob_id);
+	core.context
+		.peer_data_access()
+		.set_mode(
+			bob_id,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
 
 	// Bob's marker says his registry holds Alice too, so the copy cannot race
 	// his side of the pairing.
@@ -352,6 +360,14 @@ async fn bob_cross_device_copy_scenario() {
 		.expect("Bob: Pairing timeout - no devices connected");
 	println!("Bob: Pairing completed successfully!");
 	println!("Bob: Connected to {}", alice_id);
+	core.context
+		.peer_data_access()
+		.set_mode(
+			alice_id,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
 	std::fs::write(
 		"/tmp/spacedrive-cross-device-copy-test/bob_paired.txt",
 		"paired",

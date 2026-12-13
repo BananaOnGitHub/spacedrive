@@ -2,6 +2,7 @@
 
 pub mod connection;
 pub mod persistence;
+pub mod policy;
 pub mod registry;
 
 use chrono::{DateTime, Utc};
@@ -19,6 +20,11 @@ pub struct ConnectionInfo {
 	pub tx_bytes: u64,
 }
 pub use persistence::{DevicePersistence, PairingType, PersistedPairedDevice, TrustLevel};
+pub use policy::{
+	evaluate_persisted_status, LegacyCancelToken, LegacyOperationLease, PeerDataAccessController,
+	PeerDataAccessError, PeerDataAccessMode, PeerDataAccessStatus, PeerEvaluatedPolicy,
+	PersistedPeerDataAccess,
+};
 pub use registry::DeviceRegistry;
 
 /// Information about a device on the network

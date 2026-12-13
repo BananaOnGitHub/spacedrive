@@ -18,7 +18,7 @@ use tokio::time::timeout;
 
 #[path = "helpers/wait.rs"]
 mod wait;
-use wait::{wait_for_file, wait_for_peer, wait_until};
+use wait::{wait_for_file, wait_for_paired_device, wait_for_peer, wait_until};
 
 const TEST_DIR: &str = "/tmp/spacedrive-library-join-test";
 
@@ -118,6 +118,19 @@ async fn alice_join_scenario() {
 	.unwrap()
 	.unwrap();
 	write_marker("pairing_code.txt", &pairing_code);
+	let paired_bob = match wait_for_paired_device(&core, Duration::from_secs(60)).await {
+		Ok(id) => id,
+		Err(e) => fail("alice", format!("pairing timeout waiting for Bob: {e}")),
+	};
+	core.context
+		.peer_data_access()
+		.set_mode(
+			paired_bob,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
+	write_marker("alice_paired.txt", &paired_bob.to_string());
 
 	// Wait for Bob to join the library: his device row lands in our table.
 	let own_device_id = core.device.device_id().unwrap();
@@ -245,6 +258,15 @@ async fn bob_join_scenario() {
 		fail("bob", "pairing timeout".into());
 	}
 	println!("Bob: paired with Alice");
+	core.context
+		.peer_data_access()
+		.set_mode(
+			alice_device_id,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
+	wait_for_marker("alice_paired.txt", Duration::from_secs(30)).await;
 
 	// Bob needs any local library to address the action; mirror the CLI.
 	let scratch = core

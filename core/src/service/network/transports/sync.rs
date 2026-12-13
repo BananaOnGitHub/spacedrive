@@ -30,18 +30,33 @@ impl NetworkTransport for NetworkingService {
 	/// 3. Send via Iroh endpoint using the sync protocol ALPN
 	/// 4. Handle errors gracefully (device may be offline)
 	async fn send_sync_message(&self, target_device: Uuid, message: SyncMessage) -> Result<()> {
-		// 1. Look up NodeId for device UUID via public getter
+		// 1. Enforce owner-side peer data-access policy and look up NodeId via public getter
 		let device_registry_arc = self.device_registry();
-		let node_id = {
+		let (node_id, _lease) = {
+			let policy = {
+				let registry = device_registry_arc.read().await;
+				registry.policy_controller().clone()
+			};
+			let lease = policy
+				.begin_legacy_operation_for_device(target_device)
+				.await
+				.map_err(|e| {
+					anyhow::anyhow!(
+						"Sync egress to device {} denied under peer policy: {}",
+						target_device,
+						e
+					)
+				})?;
 			let registry = device_registry_arc.read().await;
-			registry
+			let node_id = registry
 				.get_node_id_for_device(target_device)
 				.ok_or_else(|| {
 					anyhow::anyhow!(
 						"Device {} not found in registry (not paired or offline)",
 						target_device
 					)
-				})?
+				})?;
+			(node_id, lease)
 		};
 
 		tracing::info!(
@@ -165,18 +180,33 @@ impl NetworkTransport for NetworkingService {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 		use tokio::time::{timeout, Duration};
 
-		// Look up NodeId for device UUID
+		// Enforce owner-side peer data-access policy and look up NodeId
 		let device_registry_arc = self.device_registry();
-		let node_id = {
+		let (node_id, _lease) = {
+			let policy = {
+				let registry = device_registry_arc.read().await;
+				registry.policy_controller().clone()
+			};
+			let lease = policy
+				.begin_legacy_operation_for_device(target_device)
+				.await
+				.map_err(|e| {
+					anyhow::anyhow!(
+						"Sync request to device {} denied under peer policy: {}",
+						target_device,
+						e
+					)
+				})?;
 			let registry = device_registry_arc.read().await;
-			registry
+			let node_id = registry
 				.get_node_id_for_device(target_device)
 				.ok_or_else(|| {
 					anyhow::anyhow!(
 						"Device {} not found in registry (not paired or offline)",
 						target_device
 					)
-				})?
+				})?;
+			(node_id, lease)
 		};
 
 		debug!(
@@ -347,55 +377,56 @@ impl NetworkTransport for NetworkingService {
 
 		// 4. Get DeviceRegistry to check which devices have NodeId mappings (paired devices)
 		let device_registry_arc = self.device_registry();
-		let registry = device_registry_arc.read().await;
+		let (candidates, policy) = {
+			let registry = device_registry_arc.read().await;
+			let policy = registry.policy_controller().clone();
+			let list: Vec<Uuid> = library_devices
+				.iter()
+				.filter(|device| {
+					device.uuid != our_device_id
+						&& registry.get_node_id_for_device(device.uuid).is_some()
+				})
+				.map(|device| device.uuid)
+				.collect();
+			(list, policy)
+		};
 
-		// 5. Filter to OTHER devices in this library that are paired
-		// We don't check Iroh connection state because:
-		// - Connections may be idle (no active streams) but still reachable
-		// - send_sync_message establishes connections on-demand
-		// - Better to attempt send and handle failure than skip paired devices
-		let sync_partners: Vec<Uuid> = library_devices
-			.iter()
-			.filter(|device| {
-				// Exclude ourselves (can't sync with self)
-				if device.uuid == our_device_id {
-					return false;
-				}
-
-				// Must have NodeId mapping (paired via pairing protocol)
-				// This ensures device is known to our network layer
-				registry.get_node_id_for_device(device.uuid).is_some()
-			})
-			.map(|device| device.uuid)
-			.collect();
+		// 5. Filter strictly to peers opted into LegacyTrusted (never auto-sync GrantOnly peers)
+		let mut sync_partners = Vec::new();
+		for partner in candidates {
+			if policy.evaluate_for_device(partner).await.is_ok_and(|ev| {
+				ev.mode == crate::service::network::device::PeerDataAccessMode::LegacyTrusted
+			}) {
+				sync_partners.push(partner);
+			}
+		}
 
 		tracing::debug!(
 			library_id = %library_id,
 			our_device_id = %our_device_id,
 			total_lib_devices = library_devices.len(),
 			sync_enabled_devices = library_devices.iter().filter(|d| d.sync_enabled).count(),
-			paired_devices = library_devices.iter().filter(|d| registry.get_node_id_for_device(d.uuid).is_some()).count(),
 			sync_partners = sync_partners.len(),
 			partner_uuids = ?sync_partners,
 			"Computed library sync partners"
 		);
 
-		// Debug each device's pairing status
-		for device in &library_devices {
-			if device.uuid != our_device_id {
-				let node_id = registry.get_node_id_for_device(device.uuid);
-				tracing::debug!(
-					device_uuid = %device.uuid,
-					device_name = %device.name,
-					sync_enabled = device.sync_enabled,
-					has_node_id = node_id.is_some(),
-					node_id = ?node_id,
-					"Device pairing status check"
-				);
-			}
-		}
-
 		Ok(sync_partners)
+	}
+
+	/// Check if a specific device is authorized for automatic/manual sync egress
+	async fn is_peer_sync_authorized(&self, target_device: Uuid) -> bool {
+		let policy = {
+			let registry = self.device_registry();
+			let guard = registry.read().await;
+			guard.policy_controller().clone()
+		};
+		policy
+			.evaluate_for_device(target_device)
+			.await
+			.is_ok_and(|ev| {
+				ev.mode == crate::service::network::device::PeerDataAccessMode::LegacyTrusted
+			})
 	}
 
 	/// Check if a specific device is currently reachable

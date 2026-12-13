@@ -1,7 +1,8 @@
 //! Persistence for paired devices and their connection info
 
+use super::policy::{PeerDataAccessMode, PersistedPeerDataAccess};
 use super::{DeviceInfo, SessionKeys};
-use crate::crypto::key_manager::KeyManager;
+use crate::crypto::key_manager::{KeyManager, KeyManagerError};
 use crate::service::network::{NetworkingError, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -45,10 +46,32 @@ pub struct PersistedPairedDevice {
 	/// Off unless the owner turns it on, and reset when the device pairs again.
 	#[serde(default)]
 	pub allow_remote_agent_writes: bool,
+	/// Identifies one completed pairing session for this device.
+	/// Regenerated on every pairing so re-pairing invalidates prior legacy trust.
+	#[serde(default)]
+	pub pairing_incarnation: Uuid,
+	/// Explicit owner-local data-access policy bound to endpoint and incarnation.
+	/// Absent or unreadable values fail closed to GrantOnly.
+	#[serde(default, deserialize_with = "deserialize_data_access_fail_closed")]
+	pub data_access: Option<super::policy::PersistedPeerDataAccess>,
+}
+
+fn deserialize_data_access_fail_closed<'de, D>(
+	deserializer: D,
+) -> std::result::Result<Option<PersistedPeerDataAccess>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+{
+	let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+	let Some(value) = value else {
+		return Ok(None);
+	};
+	// Unknown or corrupted policy fields fail closed to GrantOnly while preserving pairing identity.
+	Ok(serde_json::from_value(value).ok())
 }
 
 /// Trust level for persistent connections
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrustLevel {
 	/// Device was manually paired and should auto-reconnect
 	Trusted,
@@ -188,7 +211,7 @@ impl DevicePersistence {
 		Ok(devices)
 	}
 
-	/// Add a newly paired device
+	/// Add a newly paired device with default GrantOnly policy and a fresh pairing incarnation
 	pub async fn add_paired_device(
 		&self,
 		device_id: Uuid,
@@ -198,6 +221,31 @@ impl DevicePersistence {
 		pairing_type: PairingType,
 		vouched_by: Option<Uuid>,
 		vouched_at: Option<DateTime<Utc>>,
+	) -> Result<()> {
+		self.add_paired_device_with_incarnation(
+			device_id,
+			device_info,
+			session_keys,
+			relay_url,
+			pairing_type,
+			vouched_by,
+			vouched_at,
+			Uuid::new_v4(),
+		)
+		.await
+	}
+
+	/// Persist a paired device with an explicit pairing incarnation.
+	pub async fn add_paired_device_with_incarnation(
+		&self,
+		device_id: Uuid,
+		device_info: DeviceInfo,
+		session_keys: SessionKeys,
+		relay_url: Option<String>,
+		pairing_type: PairingType,
+		vouched_by: Option<Uuid>,
+		vouched_at: Option<DateTime<Utc>>,
+		pairing_incarnation: Uuid,
 	) -> Result<()> {
 		let _writing = LIST_WRITES.lock().await;
 		let mut devices = self.load_paired_devices().await?;
@@ -214,6 +262,8 @@ impl DevicePersistence {
 			vouched_by,
 			vouched_at,
 			allow_remote_agent_writes: false,
+			pairing_incarnation,
+			data_access: None,
 		};
 
 		devices.insert(device_id, paired_device);
@@ -316,6 +366,111 @@ impl DevicePersistence {
 			.await?
 			.get(&device_id)
 			.is_some_and(|device| device.allow_remote_agent_writes))
+	}
+
+	/// Load a paired device record without masking unreadable or corrupt secrets.
+	///
+	/// Returns `Ok(None)` only when the device is cleanly absent from both its
+	/// device secret and the device index list. Storage or deserialization
+	/// failures return `Err` so security evaluators fail closed.
+	pub async fn get_paired_device_strict(
+		&self,
+		device_id: Uuid,
+	) -> Result<Option<PersistedPairedDevice>> {
+		let key = Self::device_key(device_id);
+		match self.key_manager.get_secret(&key).await {
+			Ok(data) => {
+				let device = serde_json::from_slice::<PersistedPairedDevice>(&data)
+					.map_err(NetworkingError::Serialization)?;
+				if device.session_keys.is_expired() {
+					return Err(NetworkingError::AuthenticationFailed(format!(
+						"paired device {} session keys expired",
+						device_id
+					)));
+				}
+				if device.session_keys.send_key == device.session_keys.receive_key {
+					return Err(NetworkingError::AuthenticationFailed(format!(
+						"paired device {} has identical send and receive keys",
+						device_id
+					)));
+				}
+				Ok(Some(device))
+			}
+			Err(KeyManagerError::KeyNotFound(_)) => {
+				match self.key_manager.get_secret(Self::DEVICE_LIST_KEY).await {
+					Ok(list_data) => {
+						let list: Vec<Uuid> = serde_json::from_slice(&list_data)
+							.map_err(NetworkingError::Serialization)?;
+						if list.contains(&device_id) {
+							return Err(NetworkingError::Protocol(format!(
+								"paired device {} missing from key store",
+								device_id
+							)));
+						}
+						Ok(None)
+					}
+					Err(KeyManagerError::KeyNotFound(_)) => Ok(None),
+					Err(err) => Err(NetworkingError::Protocol(format!(
+						"failed to read paired device list: {}",
+						err
+					))),
+				}
+			}
+			Err(err) => Err(NetworkingError::Protocol(format!(
+				"failed to read paired device {}: {}",
+				device_id, err
+			))),
+		}
+	}
+
+	/// Update a paired device's owner-local data-access classification.
+	pub async fn set_peer_data_access(
+		&self,
+		device_id: Uuid,
+		mode: PeerDataAccessMode,
+	) -> Result<Option<PersistedPairedDevice>> {
+		let _writing = LIST_WRITES.lock().await;
+		let Some(mut device) = self.get_paired_device_strict(device_id).await? else {
+			return Ok(None);
+		};
+
+		if mode == PeerDataAccessMode::LegacyTrusted && device.trust_level == TrustLevel::Blocked {
+			return Err(NetworkingError::AuthenticationFailed(format!(
+				"blocked device {} cannot be opted into legacy_trusted",
+				device_id
+			)));
+		}
+
+		let endpoint_str = device.device_info.network_fingerprint.node_id.clone();
+		if mode == PeerDataAccessMode::LegacyTrusted {
+			endpoint_str.parse::<iroh::EndpointId>().map_err(|e| {
+				NetworkingError::Protocol(format!(
+					"cannot bind legacy_trusted policy without valid endpoint id for {}: {}",
+					device_id, e
+				))
+			})?;
+		}
+
+		if device.pairing_incarnation.is_nil() {
+			device.pairing_incarnation = Uuid::new_v4();
+		}
+
+		device.data_access = Some(PersistedPeerDataAccess {
+			mode,
+			endpoint_id: endpoint_str,
+			pairing_incarnation: device.pairing_incarnation,
+			updated_at: Utc::now(),
+		});
+
+		let key = Self::device_key(device_id);
+		let data = serde_json::to_vec(&device).map_err(|e| NetworkingError::Serialization(e))?;
+		self.key_manager
+			.set_secret(&key, &data)
+			.await
+			.map_err(|e| {
+				NetworkingError::Protocol(format!("Failed to save device {}: {}", device_id, e))
+			})?;
+		Ok(Some(device))
 	}
 
 	/// Turn a paired device's remote agent writes on or off. Returns false

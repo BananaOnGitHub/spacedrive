@@ -60,6 +60,19 @@ impl CoreAction for LibrarySyncSetupAction {
 
 		drop(registry);
 
+		if !context
+			.peer_data_access
+			.evaluate_for_device(self.input.remote_device_id)
+			.await
+			.is_ok_and(|ev| {
+				ev.mode == crate::service::network::device::PeerDataAccessMode::LegacyTrusted
+			}) {
+			return Err(ActionError::PermissionDenied {
+				action: self.action_kind().to_string(),
+				reason: "peer is restricted to grant_only data access".to_string(),
+			});
+		}
+
 		// Get library manager
 		let library_manager = context.libraries().await;
 

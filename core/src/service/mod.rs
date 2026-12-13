@@ -182,10 +182,15 @@ impl Services {
 
 		info!("Initializing networking service");
 		let logger = std::sync::Arc::new(ConsoleLogger);
-		let networking_service =
-			NetworkingService::new(device_manager, key_manager, data_dir, logger)
-				.await
-				.map_err(|e| anyhow::anyhow!("Failed to create networking service: {}", e))?;
+		let networking_service = NetworkingService::new_with_policy(
+			device_manager,
+			key_manager,
+			data_dir,
+			logger,
+			self.context.peer_data_access.clone(),
+		)
+		.await
+		.map_err(|e| anyhow::anyhow!("Failed to create networking service: {}", e))?;
 
 		self.networking = Some(Arc::new(networking_service));
 		Ok(())

@@ -58,6 +58,15 @@ impl CoreAction for MountsSyncPeersAction {
 		let mut devices = 0u32;
 		let mut sources = 0u32;
 		for (device_id, name) in connected {
+			if !context
+				.peer_data_access
+				.evaluate_for_device(device_id)
+				.await
+				.is_ok_and(|ev| {
+					ev.mode == crate::service::network::device::PeerDataAccessMode::LegacyTrusted
+				}) {
+				continue;
+			}
 			match peer::sync_device(&context, device_id, name.clone()).await {
 				Ok(count) => {
 					devices += 1;

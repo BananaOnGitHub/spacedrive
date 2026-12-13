@@ -151,6 +151,11 @@ pub trait NetworkTransport: Send + Sync {
 		false
 	}
 
+	/// Whether peer data-access policy permits automatic or on-demand sync with `target_device`.
+	async fn is_peer_sync_authorized(&self, _target_device: Uuid) -> bool {
+		true
+	}
+
 	/// Get transport name for debugging
 	fn transport_name(&self) -> &'static str {
 		"UnknownTransport"

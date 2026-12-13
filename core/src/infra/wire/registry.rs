@@ -11,6 +11,64 @@ use serde::de::DeserializeOwned;
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 
+async fn enforce_wire_peer_policy(
+	method: &str,
+	context: &Arc<crate::context::CoreContext>,
+	session: &crate::infra::api::SessionContext,
+) -> Result<(), String> {
+	let Some(peer_id) = session
+		.caller
+		.peer()
+		.or_else(|| crate::infra::api::Caller::current().peer())
+	else {
+		return Ok(());
+	};
+
+	use crate::service::network::device::PeerDataAccessMode;
+	use crate::service::network::protocol::remote_ops::{peer_access, PeerAccess};
+
+	match peer_access(method) {
+		PeerAccess::Refused => Err(format!("{method} is not allowed from a peer")),
+		PeerAccess::GrantEnumeration => context
+			.peer_data_access
+			.evaluate_for_device(peer_id)
+			.await
+			.map(|_| ())
+			.map_err(|err| format!("{method} is not allowed from a peer: {err}")),
+		PeerAccess::AgentWrite => {
+			let eval = context
+				.peer_data_access
+				.evaluate_for_device(peer_id)
+				.await
+				.map_err(|err| format!("{method} requires legacy_trusted peer access: {err}"))?;
+			if eval.mode != PeerDataAccessMode::LegacyTrusted {
+				return Err(format!("{method} requires legacy_trusted peer access"));
+			}
+			let allowed = context
+				.peer_data_access
+				.persistence()
+				.remote_agent_writes_allowed(peer_id)
+				.await
+				.unwrap_or(false);
+			if !allowed {
+				return Err(format!("{method} is not allowed from a peer"));
+			}
+			Ok(())
+		}
+		PeerAccess::LegacyTrusted => {
+			let eval = context
+				.peer_data_access
+				.evaluate_for_device(peer_id)
+				.await
+				.map_err(|err| format!("{method} requires legacy_trusted peer access: {err}"))?;
+			if eval.mode != PeerDataAccessMode::LegacyTrusted {
+				return Err(format!("{method} requires legacy_trusted peer access"));
+			}
+			Ok(())
+		}
+	}
+}
+
 /// Registry handler for library queries - thin wrapper calling business logic
 pub fn handle_library_query<Q>(
 	context: Arc<crate::context::CoreContext>,
@@ -21,10 +79,17 @@ pub fn handle_library_query<Q>(
 >
 where
 	Q: crate::infra::query::LibraryQuery + 'static,
-	Q::Input: serde::de::DeserializeOwned + std::fmt::Debug + 'static,
+	Q::Input: serde::de::DeserializeOwned + std::fmt::Debug + crate::infra::wire::Wire + 'static,
 	Q::Output: serde::Serialize + std::fmt::Debug + 'static,
 {
 	Box::pin(async move {
+		enforce_wire_peer_policy(
+			<Q::Input as crate::infra::wire::Wire>::METHOD,
+			&context,
+			&session,
+		)
+		.await?;
+
 		// Create dispatcher
 		let dispatcher = crate::infra::api::dispatcher::ApiDispatcher::new(context.clone());
 
@@ -52,10 +117,17 @@ pub fn handle_core_query<Q>(
 >
 where
 	Q: crate::infra::query::CoreQuery + 'static,
-	Q::Input: serde::de::DeserializeOwned + std::fmt::Debug + 'static,
+	Q::Input: serde::de::DeserializeOwned + std::fmt::Debug + crate::infra::wire::Wire + 'static,
 	Q::Output: serde::Serialize + std::fmt::Debug + 'static,
 {
 	Box::pin(async move {
+		enforce_wire_peer_policy(
+			<Q::Input as crate::infra::wire::Wire>::METHOD,
+			&context,
+			&session,
+		)
+		.await?;
+
 		// Create dispatcher
 		let dispatcher = crate::infra::api::dispatcher::ApiDispatcher::new(context.clone());
 
@@ -87,6 +159,13 @@ where
 	A::Output: serde::Serialize + std::fmt::Debug + 'static,
 {
 	Box::pin(async move {
+		enforce_wire_peer_policy(
+			<A::Input as crate::infra::wire::Wire>::METHOD,
+			&context,
+			&session,
+		)
+		.await?;
+
 		// An action that registered a validator is validated again here,
 		// over the payload as sent, and an error finding refuses it before
 		// it runs.
@@ -129,10 +208,17 @@ pub fn handle_core_action<A>(
 >
 where
 	A: crate::infra::action::CoreAction + 'static,
-	A::Input: serde::de::DeserializeOwned + std::fmt::Debug + 'static,
+	A::Input: serde::de::DeserializeOwned + std::fmt::Debug + crate::infra::wire::Wire + 'static,
 	A::Output: serde::Serialize + std::fmt::Debug + 'static,
 {
 	Box::pin(async move {
+		enforce_wire_peer_policy(
+			<A::Input as crate::infra::wire::Wire>::METHOD,
+			&context,
+			&session,
+		)
+		.await?;
+
 		// Create dispatcher
 		let dispatcher = crate::infra::api::dispatcher::ApiDispatcher::new(context.clone());
 
@@ -161,9 +247,14 @@ pub fn handle_library_validate<A>(
 >
 where
 	A: crate::infra::action::preflight::ValidatedAction + 'static,
-	A::Input: serde::de::DeserializeOwned + 'static,
+	A::Input: serde::de::DeserializeOwned + crate::infra::wire::Wire + 'static,
 {
 	Box::pin(async move {
+		let name =
+			crate::infra::wire::registry::op_name(<A::Input as crate::infra::wire::Wire>::METHOD);
+		let validate_method = format!("validate:{name}");
+		enforce_wire_peer_policy(&validate_method, &context, &session).await?;
+
 		let dispatcher = crate::infra::api::dispatcher::ApiDispatcher::new(context.clone());
 		let input: A::Input = serde_json::from_value(payload).map_err(|e| e.to_string())?;
 		let validation = dispatcher
@@ -185,9 +276,14 @@ pub fn handle_library_preview<A>(
 >
 where
 	A: crate::infra::action::preflight::PreviewableAction + 'static,
-	A::Input: serde::de::DeserializeOwned + 'static,
+	A::Input: serde::de::DeserializeOwned + crate::infra::wire::Wire + 'static,
 {
 	Box::pin(async move {
+		let name =
+			crate::infra::wire::registry::op_name(<A::Input as crate::infra::wire::Wire>::METHOD);
+		let preview_method = format!("preview:{name}");
+		enforce_wire_peer_policy(&preview_method, &context, &session).await?;
+
 		let dispatcher = crate::infra::api::dispatcher::ApiDispatcher::new(context.clone());
 		let input: A::Input = serde_json::from_value(payload).map_err(|e| e.to_string())?;
 		let plan = dispatcher

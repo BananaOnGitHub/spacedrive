@@ -1406,6 +1406,15 @@ pub async fn sync_device(
 	device_id: Uuid,
 	device_label: String,
 ) -> anyhow::Result<usize> {
+	let _lease = context
+		.peer_data_access
+		.begin_legacy_operation_for_device(device_id)
+		.await
+		.map_err(|err| {
+			anyhow::anyhow!(
+				"peer replication denied for grant_only/untrusted device {device_id}: {err}"
+			)
+		})?;
 	let lock = sync_lock(device_id);
 	let _guard = lock.lock().await;
 	let (response, _) = request(context, device_id, &ByteRangeRequest::ListSources).await?;

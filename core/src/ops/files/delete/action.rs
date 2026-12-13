@@ -33,8 +33,24 @@ impl LibraryAction for FileDeleteAction {
 	async fn execute(
 		self,
 		library: std::sync::Arc<crate::library::Library>,
-		_context: Arc<CoreContext>,
+		context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
+		if let Some(peer_id) = crate::infra::api::Caller::current().peer() {
+			let trusted = context
+				.peer_data_access
+				.evaluate_for_device(peer_id)
+				.await
+				.is_ok_and(|ev| {
+					ev.mode == crate::service::network::device::PeerDataAccessMode::LegacyTrusted
+				});
+			if !trusted {
+				return Err(ActionError::PermissionDenied {
+					action: self.action_kind().to_string(),
+					reason: "peer is restricted to grant_only data access".to_string(),
+				});
+			}
+		}
+
 		let mode = if self.options.permanent {
 			DeleteMode::Permanent
 		} else {

@@ -819,6 +819,7 @@ async fn register_default_protocol_handlers(
 	));
 	let mut event_subscriber = networking.subscribe_events();
 	let job_activity_registry = networking.device_registry();
+	let job_activity_context = context.clone();
 
 	// The cache keeps terminal jobs so a just-finished run stays inspectable,
 	// but a busy peer completes thousands a day, so old ones are swept.
@@ -835,12 +836,25 @@ async fn register_default_protocol_handlers(
 
 	tokio::spawn(async move {
 		use service::network::core::NetworkEvent;
-		use service::network::device::DeviceState;
+		use service::network::device::{DeviceState, PeerDataAccessMode};
 		use tokio::sync::broadcast::error::RecvError;
 
 		let subscribe = |device_id: uuid::Uuid| {
 			let client = job_activity_client.clone();
+			let ctx = job_activity_context.clone();
 			async move {
+				if !ctx
+					.peer_data_access
+					.evaluate_for_device(device_id)
+					.await
+					.is_ok_and(|ev| ev.mode == PeerDataAccessMode::LegacyTrusted)
+				{
+					tracing::debug!(
+						%device_id,
+						"skipping automatic job activity subscription for restricted peer"
+					);
+					return;
+				}
 				match client.subscribe_to_device(device_id, None).await {
 					Ok(()) => {}
 					Err(err) => tracing::warn!(

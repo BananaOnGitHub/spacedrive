@@ -36,6 +36,27 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Phase 1.2.3b1 owner-side peer data-access policy (December 13, branch
+`feat/phase1-2-recursive-downloads`). Implemented strict `GrantOnly` vs
+`LegacyTrusted` classification on `PeerDataAccessController` bound to paired
+device UUID, canonical Iroh `EndpointId`, and `pairing_incarnation` under
+`KeyManager` persistence. Missing, unreadable, nil-incarnation, or
+mismatched records fail closed to `GrantOnly`; re-pairing mints a new incarnation
+and clears `LegacyTrusted`. Centralized enforcement gates both incoming peer
+reads/writes (`DOWNLOAD_ALPN`, `FILE_TRANSFER_ALPN` PULL/PUSH, `BYTERANGE_ALPN`,
+`SYNC_ALPN`, `JOB_ACTIVITY_ALPN`, `REMOTE_OPS_ALPN`, `FILE_DELETE_ALPN`, and
+`MESSAGING_ALPN` `Library` frames) and outbound automatic egress (`SyncTransport`,
+`PeerSync`, assertion outbox drain, mount auto-sync, `FileSharingService`, remote
+`files.copy`/`delete`/`rename`, discovery, sync setup, and `JobActivityClient`),
+while leaving pairing/control frames, owner-local operations, and
+`query:agent.enumerate_directory` active under `GrantOnly`. Added
+`network.device.data_access` (owner-local only), `network.device.data_access.get`,
+closed-world route-coverage checks, 20-scenario `peer_data_access_policy_test`,
+and explicit `LegacyTrusted` opt-in across legacy transfer/sync integration
+fixtures. Next gate: Phase 1.2.3b2 grant-scoped single-file payload pull on
+`spacedrive/download/1`. Phase 1.2.4 remains blocked. Handoff:
+`development/PHASE1_2_3B1_HANDOFF.md`.
+
 Phase 1.2.3a grant-scoped payload authorization design (December 13, branch
 `feat/phase1-2-recursive-downloads`). Source review confirms `sdg_s.` minting
 and verification are wired to existing grant authorization and enumeration.

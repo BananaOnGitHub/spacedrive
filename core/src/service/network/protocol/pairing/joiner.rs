@@ -188,7 +188,7 @@ impl PairingProtocolHandler {
 				.and_then(|ep| ep.addr().relay_urls().next().map(|r| r.to_string()));
 
 			// Complete pairing in device registry
-			{
+			let policy_controller = {
 				let mut registry = self.device_registry.write().await;
 				registry
 					.complete_pairing(
@@ -201,7 +201,19 @@ impl PairingProtocolHandler {
 						None,
 					)
 					.await?;
-			}
+				registry.policy_controller().clone()
+			};
+
+			policy_controller
+				.close_and_drain_for_device(
+					device_id,
+					initiator_device_info
+						.network_fingerprint
+						.node_id
+						.parse()
+						.ok(),
+				)
+				.await;
 
 			// Mark initiator as connected
 			{

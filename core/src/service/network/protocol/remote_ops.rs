@@ -217,9 +217,11 @@ pub async fn subscribe_logs(
 /// How a paired device's call to one method is treated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerAccess {
-	/// Runs, under the trust pairing already gives.
-	Open,
-	/// Runs only for a device whose owner turned on remote agent writes.
+	/// Permitted for `GrantOnly` and `LegacyTrusted` peers (must validate a bearer grant).
+	GrantEnumeration,
+	/// Legacy paired-device op permitted only when opted into `LegacyTrusted`.
+	LegacyTrusted,
+	/// Runs only for a `LegacyTrusted` device whose owner turned on remote agent writes.
 	AgentWrite,
 	/// Never runs from a peer.
 	Refused,
@@ -227,7 +229,7 @@ pub enum PeerAccess {
 
 /// Ops that write through an agent grant. They still need a valid
 /// read-write grant token, and run from a peer only when that device is
-/// opted in.
+/// opted into both `LegacyTrusted` and `allow_remote_agent_writes`.
 pub const PEER_AGENT_WRITES: &[&str] = &[
 	"agent.write_file",
 	"agent.make_dir",
@@ -235,10 +237,7 @@ pub const PEER_AGENT_WRITES: &[&str] = &[
 	"agent.delete",
 ];
 
-/// Ops a peer may never call. Minting, extending or revoking a grant is the
-/// owner's act on this device. Undo and restore write through the same
-/// change path as the agent ops with no grant at all. The opt-in itself
-/// would let a peer grant itself writes.
+/// Ops a peer may never call regardless of data-access mode.
 pub const PEER_REFUSED: &[&str] = &[
 	"grants.create",
 	"grants.extend",
@@ -246,53 +245,314 @@ pub const PEER_REFUSED: &[&str] = &[
 	"files.undo",
 	"spaces.restore",
 	"network.device.agent_writes",
+	"network.device.data_access",
+	"network.device.data_access.get",
 ];
 
-/// Reads under the guarded prefixes that a peer may make.
-pub const PEER_GRANT_READS: &[&str] = &[
-	"agent.stat",
-	"agent.enumerate_directory",
-	"grants.list",
-	"grants.audit",
-	"grants.setup",
-];
+/// Reads permitted for `GrantOnly` paired peers (explicitly grant-authorized enumeration only).
+pub const PEER_GRANT_READS: &[&str] = &["agent.enumerate_directory"];
 
 /// Ops under these prefixes act for a registered client on this device or
-/// manage those clients, so none of them runs for a peer.
+/// manage those clients or transfer plans, so none of them runs for a peer.
 pub const PEER_CLOSED_PREFIXES: &[&str] = &["clients.", "bindings.", "transfer_plans."];
 
-/// Every op under these prefixes must be listed above. One that is not is
-/// refused, so a new grant or agent op is closed to peers until someone
-/// decides otherwise.
+/// Every op under these prefixes must be explicitly classified below.
 pub const PEER_GUARDED_PREFIXES: &[&str] = &["agent.", "grants."];
+
+/// Explicit closed-world inventory of legacy operations allowed only for
+/// `LegacyTrusted` peers. Any newly registered operation outside these lists
+/// defaults to [`PeerAccess::Refused`] and trips the route-coverage test.
+pub const PEER_LEGACY_TRUSTED_OPS: &[&str] = &[
+	"adapters.config",
+	"adapters.list",
+	"adapters.update",
+	"actors.list",
+	"actors.me",
+	"agent.stat",
+	"ai.cloud_caption.configure",
+	"ai.models.delete",
+	"ai.models.download",
+	"ai.providers.list",
+	"backup.cloud.credentials.list",
+	"backup.cloud.credentials.mint",
+	"backup.cloud.drives.create",
+	"backup.cloud.drives.delete",
+	"backup.cloud.drives.detach",
+	"backup.cloud.drives.list",
+	"backup.cloud.keys.answer",
+	"backup.cloud.keys.finish",
+	"backup.cloud.keys.pending",
+	"backup.cloud.keys.request",
+	"backup.cloud.remove_device",
+	"backup.cloud.sign_in.poll",
+	"backup.cloud.sign_in.start",
+	"backup.cloud.sign_out",
+	"backup.cloud.status",
+	"backup.create",
+	"backup.devices.approve",
+	"backup.devices.finish_attach",
+	"backup.devices.join",
+	"backup.devices.list",
+	"backup.devices.repair",
+	"backup.devices.revoke",
+	"backup.devices.rotate",
+	"backup.gc",
+	"backup.gc.configure",
+	"backup.read.list",
+	"backup.read.stat",
+	"backup.restore",
+	"backup.run",
+	"backup.status",
+	"cli.install",
+	"cli.status",
+	"cli.uninstall",
+	"config.app.get",
+	"config.app.update",
+	"config.library.get",
+	"config.library.update",
+	"core.events.list",
+	"core.index_reset",
+	"core.index_status",
+	"core.reset",
+	"core.status",
+	"decisions.backend.configure",
+	"decisions.get",
+	"decisions.run",
+	"decisions.schemas.list",
+	"device.update",
+	"devices.list",
+	"extensions.list",
+	"extensions.models",
+	"extensions.run_job",
+	"files.alternate_instances",
+	"files.archive",
+	"files.by_id",
+	"files.by_path",
+	"files.by_tag",
+	"files.collection_listing",
+	"files.content_kind_stats",
+	"files.copy",
+	"files.createFolder",
+	"files.delete",
+	"files.directory_listing",
+	"files.duplicates",
+	"files.extract",
+	"files.flatten",
+	"files.link",
+	"files.local_path",
+	"files.media_listing",
+	"files.merge",
+	"files.organize",
+	"files.rename",
+	"files.rename_batch",
+	"files.set_attributes",
+	"files.sidecars",
+	"files.size_tree",
+	"files.stream_url",
+	"files.trash_empty",
+	"files.trash_list",
+	"grants.audit",
+	"grants.list",
+	"grants.setup",
+	"indexing.start",
+	"indexing.startup",
+	"jobs.active",
+	"jobs.cancel",
+	"jobs.get_copy_metadata",
+	"jobs.info",
+	"jobs.journal",
+	"jobs.list",
+	"jobs.pause",
+	"jobs.remote.all_devices",
+	"jobs.remote.for_device",
+	"jobs.resume",
+	"layouts.add_group",
+	"layouts.add_item",
+	"layouts.create",
+	"layouts.delete",
+	"layouts.delete_group",
+	"layouts.delete_item",
+	"layouts.get",
+	"layouts.get_sidebar",
+	"layouts.list",
+	"layouts.reorder_groups",
+	"layouts.reorder_items",
+	"layouts.update",
+	"layouts.update_group",
+	"libraries.backup",
+	"libraries.backup.verify",
+	"libraries.create",
+	"libraries.delete",
+	"libraries.info",
+	"libraries.list",
+	"libraries.open",
+	"libraries.rename",
+	"libraries.restore",
+	"media.footage.capabilities",
+	"media.footage.export",
+	"media.footage.run",
+	"media.footage.status",
+	"media.footage.summaries",
+	"media.sidecars",
+	#[cfg(feature = "footage-clips")]
+	"media.clips.search",
+	#[cfg(feature = "footage-clips")]
+	"media.footage.read",
+	#[cfg(feature = "footage-clips")]
+	"media.timeline.export",
+	#[cfg(feature = "video-proxies")]
+	"media.proxies.generate",
+	#[cfg(feature = "video-shots")]
+	"media.shots.detect",
+	#[cfg(feature = "video-shots")]
+	"media.shots.list",
+	#[cfg(feature = "speech-to-text")]
+	"media.transcribe",
+	"models.whisper.delete",
+	"models.whisper.download",
+	"models.whisper.list",
+	"mounts.cache_clear",
+	"mounts.cache_status",
+	"mounts.fuse_list",
+	"mounts.fuse_mount",
+	"mounts.fuse_unmount",
+	"mounts.nfs_list",
+	"mounts.nfs_mount",
+	"mounts.nfs_unmount",
+	"mounts.read_trace",
+	"mounts.replication_set_paused",
+	"mounts.replication_status",
+	"mounts.status",
+	"mounts.sync_peers",
+	"mounts.trace_set",
+	"navigation.focus",
+	"navigation.set_focus",
+	"network.device.revoke",
+	"network.devices.list",
+	"network.pair.cancel",
+	"network.pair.confirmProxy",
+	"network.pair.generate",
+	"network.pair.join",
+	"network.pair.status",
+	"network.pair.vouch",
+	"network.pair.vouching_session",
+	"network.spacedrop.send",
+	"network.start",
+	"network.status",
+	"network.stop",
+	"network.sync_setup",
+	"network.sync_setup.discover",
+	"paths.compare",
+	"paths.context",
+	"paths.system_folders",
+	"probe.preflight",
+	"processes.leases",
+	"processes.list",
+	"processes.logs",
+	"processes.register",
+	"processes.start",
+	"processes.stop",
+	"redundancy.summary",
+	"search.content",
+	"search.content.rebuild",
+	"search.files",
+	"search.grep",
+	"search.media",
+	"search.semantic",
+	"search.semantic.status",
+	"sources.assertions.merge",
+	"sources.create",
+	"sources.delete",
+	"sources.freeze",
+	"sources.get",
+	"sources.list",
+	"sources.list_items",
+	"sources.list_records",
+	"sources.media_listing",
+	"sources.relocate",
+	"sources.search",
+	"sources.sync",
+	"sources.track",
+	"sources.update",
+	"sources.validate_path",
+	"sources.verify",
+	"spaces.changes",
+	"spaces.copy_in",
+	"spaces.create",
+	"spaces.delete",
+	"spaces.export",
+	"spaces.get",
+	"spaces.history",
+	"spaces.history.purge",
+	"spaces.import",
+	"spaces.list",
+	"spaces.provenance",
+	"spaces.snapshot.create",
+	"spaces.snapshot.delete",
+	"spaces.snapshot.list",
+	"spaces.update",
+	"sync.activity",
+	"sync.eventLog",
+	"sync.metrics",
+	"sync.partners",
+	"tags.ancestors",
+	"tags.apply",
+	"tags.by_id",
+	"tags.children",
+	"tags.create",
+	"tags.delete",
+	"tags.search",
+	"tags.unapply",
+	"test.ping",
+	"thumbs.generate",
+	"thumbs.request",
+	"thumbstrips.request",
+	"tools.install",
+	"tools.list",
+	"volumes.add_cloud",
+	"volumes.eject",
+	"volumes.index",
+	"volumes.list",
+	"volumes.refresh",
+	"volumes.remove_cloud",
+	"volumes.speed_test",
+	"volumes.track",
+	"volumes.untrack",
+	"worktree.snapshot.flush",
+	"worktree.snapshot.status",
+];
 
 /// Classify a wire method for a call from a paired device.
 ///
-/// Only actions are guarded. Validation and preview handlers read over an
-/// action's input and change nothing.
+/// Closed-world: only `query:agent.enumerate_directory` is open to `GrantOnly`
+/// peers. Every other operation must appear in an explicit category above, and
+/// unknown methods always fail closed to [`PeerAccess::Refused`].
 pub fn peer_access(method: &str) -> PeerAccess {
 	let name = op_name(method);
+	let preflight = method.starts_with("validate:") || method.starts_with("preview:");
 	if PEER_CLOSED_PREFIXES
 		.iter()
 		.any(|prefix| name.starts_with(prefix))
 	{
 		return PeerAccess::Refused;
 	}
-	let is_action = method.starts_with("action:");
-	if PEER_REFUSED.contains(&name) && is_action {
+	if PEER_REFUSED.contains(&name) {
 		return PeerAccess::Refused;
 	}
-	if PEER_AGENT_WRITES.contains(&name) && is_action {
+	if method == "query:agent.enumerate_directory" {
+		return PeerAccess::GrantEnumeration;
+	}
+	if PEER_GRANT_READS.contains(&name) {
+		// Non-query variants on enumeration (such as validate/preview/action) fail closed.
+		return PeerAccess::Refused;
+	}
+	if !preflight && method.starts_with("action:") && PEER_AGENT_WRITES.contains(&name) {
 		return PeerAccess::AgentWrite;
 	}
-	let guarded = PEER_GUARDED_PREFIXES
-		.iter()
-		.any(|prefix| name.starts_with(prefix));
-	let preflight = method.starts_with("validate:") || method.starts_with("preview:");
-	if guarded && !preflight && !PEER_GRANT_READS.contains(&name) {
-		return PeerAccess::Refused;
+	if PEER_LEGACY_TRUSTED_OPS.contains(&name) {
+		return PeerAccess::LegacyTrusted;
 	}
-	PeerAccess::Open
+	PeerAccess::Refused
 }
 
 pub struct RemoteOpsProtocolHandler {
@@ -310,31 +570,18 @@ impl RemoteOpsProtocolHandler {
 		}
 	}
 
-	/// Whether `device_id` may call `method` here, per [`peer_access`] and
-	/// the device's own opt-in.
-	async fn peer_may_call(&self, device_id: Uuid, method: &str) -> bool {
-		match peer_access(method) {
-			PeerAccess::Open => true,
-			PeerAccess::Refused => false,
-			PeerAccess::AgentWrite => {
-				let persistence = self.device_registry.read().await.persistence();
-				// An unreadable pairing store refuses: the opt-in cannot be shown.
-				match persistence.remote_agent_writes_allowed(device_id).await {
-					Ok(allowed) => allowed,
-					Err(err) => {
-						tracing::warn!(
-							%device_id,
-							"remote_ops: could not read the agent write opt-in: {err}"
-						);
-						false
-					}
-				}
-			}
-		}
+	async fn policy_controller(
+		&self,
+	) -> Arc<crate::service::network::device::PeerDataAccessController> {
+		self.device_registry
+			.read()
+			.await
+			.policy_controller()
+			.clone()
 	}
 
-	/// Answer one call from the paired device `device_id`: refuse it under
-	/// the peer policy, or run it as that device.
+	/// Answer one call from the paired device `device_id`: enforce centralized
+	/// peer data-access policy, or run it as that device.
 	pub async fn respond_call(
 		&self,
 		device_id: Uuid,
@@ -342,13 +589,89 @@ impl RemoteOpsProtocolHandler {
 		library_id: Option<Uuid>,
 		payload: serde_json::Value,
 	) -> RemoteOpResponse {
-		if op_name(&method) == "agent.enumerate_directory" && library_id.is_none() {
-			return RemoteOpResponse::Err("explicit serving library required".into());
-		}
-		if !self.peer_may_call(device_id, &method).await {
-			tracing::info!(%device_id, method, "remote_ops: refused a call from a paired device");
+		self.respond_call_verified(device_id, None, method, library_id, payload)
+			.await
+	}
+
+	async fn respond_call_verified(
+		&self,
+		device_id: Uuid,
+		expected_node_id: Option<EndpointId>,
+		method: String,
+		library_id: Option<Uuid>,
+		payload: serde_json::Value,
+	) -> RemoteOpResponse {
+		let access = peer_access(&method);
+		if access == PeerAccess::Refused {
+			tracing::info!(%device_id, method, "remote_ops: refused closed method from peer");
 			return RemoteOpResponse::Err(format!("{method} is not allowed from a peer"));
 		}
+
+		let policy = self.policy_controller().await;
+
+		let lease = match access {
+			PeerAccess::Refused => unreachable!(),
+			PeerAccess::GrantEnumeration => {
+				if library_id.is_none() {
+					return RemoteOpResponse::Err("explicit serving library required".into());
+				}
+				let eval_res = match expected_node_id {
+					Some(ep) => policy.evaluate_for_node(&self.device_registry, ep).await,
+					None => policy.evaluate_for_device(device_id).await,
+				};
+				if let Err(err) = eval_res {
+					tracing::info!(%device_id, method, error = %err, "remote_ops: refused grant enumeration");
+					return RemoteOpResponse::Err(format!(
+						"{method} is not allowed from a peer: {err}"
+					));
+				}
+				None
+			}
+			PeerAccess::LegacyTrusted | PeerAccess::AgentWrite => {
+				if access == PeerAccess::AgentWrite {
+					let persistence = self.device_registry.read().await.persistence();
+					let allowed = match persistence.remote_agent_writes_allowed(device_id).await {
+						Ok(allowed) => allowed,
+						Err(err) => {
+							tracing::warn!(
+								%device_id,
+								"remote_ops: could not read the agent write opt-in: {err}"
+							);
+							false
+						}
+					};
+					if !allowed {
+						tracing::info!(%device_id, method, "remote_ops: refused agent write without opt-in");
+						return RemoteOpResponse::Err(format!(
+							"{method} is not allowed from a peer"
+						));
+					}
+				}
+
+				let lease_res = match expected_node_id {
+					Some(ep) => {
+						policy
+							.begin_legacy_operation_for_node(&self.device_registry, ep)
+							.await
+					}
+					None => policy.begin_legacy_operation_for_device(device_id).await,
+				};
+				match lease_res {
+					Ok(lease) => Some(lease),
+					Err(err) => {
+						tracing::info!(
+							%device_id,
+							method,
+							error = %err,
+							"remote_ops: denied legacy operation for restricted peer"
+						);
+						return RemoteOpResponse::Err(format!(
+							"{method} requires legacy_trusted peer access: {err}"
+						));
+					}
+				}
+			}
+		};
 
 		// A caller that names no library means "your library": resolve the
 		// first open one so library ops work without the caller learning the
@@ -365,26 +688,38 @@ impl RemoteOpsProtocolHandler {
 				.map(|library| library.id()),
 		};
 
-		match crate::infra::daemon::rpc::execute_json_operation_with_context(
+		let exec = crate::infra::daemon::rpc::execute_json_operation_with_context(
 			&method,
 			library_id,
 			payload,
 			&self.context,
 			crate::infra::api::Caller::Peer(device_id),
 			None,
-		)
-		.await
-		{
+		);
+
+		let result = if let Some(lease) = lease {
+			let cancel = lease.cancel_token().clone();
+			tokio::select! {
+				biased;
+				_ = cancel.cancelled() => Err("legacy peer access revoked".to_string()),
+				res = exec => res,
+			}
+		} else {
+			exec.await
+		};
+
+		match result {
 			Ok(value) => RemoteOpResponse::Ok(value),
 			Err(err) => RemoteOpResponse::Err(err),
 		}
 	}
 
-	/// Forward the log bus onto the stream until the subscriber goes away.
+	/// Forward the log bus onto the stream until the subscriber leaves or legacy access is revoked.
 	async fn stream_logs<W: AsyncWrite + Send + Unpin>(
 		&self,
 		send: &mut W,
 		filter: Option<crate::infra::daemon::types::LogFilter>,
+		lease: &crate::service::network::device::LegacyOperationLease,
 	) -> anyhow::Result<()> {
 		let Some(bus) = crate::infra::event::log_emitter::global_log_bus() else {
 			write_frame(send, &RemoteOpResponse::Err("log bus not available".into())).await?;
@@ -392,24 +727,37 @@ impl RemoteOpsProtocolHandler {
 		};
 
 		let mut subscriber = bus.subscribe();
+		let cancel = lease.cancel_token();
 		loop {
-			match subscriber.recv().await {
-				Ok(msg) => {
-					if filter.as_ref().is_some_and(|f| !f.matches(&msg)) {
-						continue;
-					}
-					// A write failure is the subscriber leaving; that ends
-					// the forwarding, not an error worth reporting.
-					if write_frame(send, &RemoteOpResponse::Log(msg))
-						.await
-						.is_err()
-					{
-						return Ok(());
-					}
+			tokio::select! {
+				biased;
+				_ = cancel.cancelled() => {
+					let _ = write_frame(
+						send,
+						&RemoteOpResponse::Err("legacy peer access revoked".into()),
+					)
+					.await;
 					let _ = send.flush().await;
+					return Ok(());
 				}
-				Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-				Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+				recv_res = subscriber.recv() => match recv_res {
+					Ok(msg) => {
+						if filter.as_ref().is_some_and(|f| !f.matches(&msg)) {
+							continue;
+						}
+						// A write failure is the subscriber leaving; that ends
+						// the forwarding, not an error worth reporting.
+						if write_frame(send, &RemoteOpResponse::Log(msg))
+							.await
+							.is_err()
+						{
+							return Ok(());
+						}
+						let _ = send.flush().await;
+					}
+					Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+					Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+				}
 			}
 		}
 	}
@@ -427,19 +775,22 @@ impl super::ProtocolHandler for RemoteOpsProtocolHandler {
 		mut recv: Box<dyn AsyncRead + Send + Unpin>,
 		remote_node_id: EndpointId,
 	) {
-		// Only paired devices are served; the registry is the trust set.
-		let device_id = {
-			let registry = self.device_registry.read().await;
-			registry.get_device_by_node(remote_node_id)
+		let policy = self.policy_controller().await;
+		let evaluated = match policy
+			.evaluate_for_node(&self.device_registry, remote_node_id)
+			.await
+		{
+			Ok(ev) => ev,
+			Err(err) => {
+				let _ = write_frame(
+					&mut send,
+					&RemoteOpResponse::Err(format!("device not authorized: {err}")),
+				)
+				.await;
+				return;
+			}
 		};
-		let Some(device_id) = device_id else {
-			let _ = write_frame(
-				&mut send,
-				&RemoteOpResponse::Err("device not paired".into()),
-			)
-			.await;
-			return;
-		};
+		let device_id = evaluated.device_id;
 
 		let request: RemoteOpRequest = match read_frame(&mut recv).await {
 			Ok(request) => request,
@@ -482,7 +833,13 @@ impl super::ProtocolHandler for RemoteOpsProtocolHandler {
 				};
 				tracing::info!("remote_ops: {method} from device {device_id}");
 				let mut response = self
-					.respond_call(device_id, method, library_id, payload)
+					.respond_call_verified(
+						device_id,
+						Some(remote_node_id),
+						method,
+						library_id,
+						payload,
+					)
 					.await;
 				if enumeration
 					&& rmp_serde::to_vec(&response).map_or(true, |bytes| bytes.len() > 512 * 1024)
@@ -506,8 +863,25 @@ impl super::ProtocolHandler for RemoteOpsProtocolHandler {
 				}
 			}
 			RemoteOpRequest::SubscribeLogs { filter } => {
+				let lease = match policy
+					.begin_legacy_operation_for_node(&self.device_registry, remote_node_id)
+					.await
+				{
+					Ok(lease) => lease,
+					Err(err) => {
+						let _ = write_frame(
+							&mut send,
+							&RemoteOpResponse::Err(format!(
+								"log subscription requires legacy_trusted peer access: {err}"
+							)),
+						)
+						.await;
+						let _ = send.flush().await;
+						return;
+					}
+				};
 				tracing::info!("remote_ops: log subscription from device {device_id}");
-				if let Err(err) = self.stream_logs(&mut send, filter).await {
+				if let Err(err) = self.stream_logs(&mut send, filter, &lease).await {
 					tracing::debug!("remote_ops: log stream failed: {err}");
 				}
 			}
@@ -549,7 +923,8 @@ impl super::ProtocolHandler for RemoteOpsProtocolHandler {
 mod tests {
 	use super::*;
 	use crate::infra::wire::registry::{
-		CORE_ACTIONS, CORE_QUERIES, LIBRARY_ACTIONS, LIBRARY_QUERIES,
+		CORE_ACTIONS, CORE_QUERIES, LIBRARY_ACTIONS, LIBRARY_PREVIEWS, LIBRARY_QUERIES,
+		LIBRARY_VALIDATES,
 	};
 
 	fn registered() -> Vec<&'static str> {
@@ -558,6 +933,8 @@ mod tests {
 			.chain(CORE_ACTIONS.keys())
 			.chain(LIBRARY_QUERIES.keys())
 			.chain(CORE_QUERIES.keys())
+			.chain(LIBRARY_VALIDATES.keys())
+			.chain(LIBRARY_PREVIEWS.keys())
 			.copied()
 			.collect()
 	}
@@ -567,6 +944,8 @@ mod tests {
 		for name in PEER_REFUSED {
 			let method = format!("action:{name}.input");
 			assert_eq!(peer_access(&method), PeerAccess::Refused, "{method}");
+			let validate = format!("validate:{name}");
+			assert_eq!(peer_access(&validate), PeerAccess::Refused, "{validate}");
 		}
 		for name in PEER_AGENT_WRITES {
 			let method = format!("action:{name}.input");
@@ -577,6 +956,7 @@ mod tests {
 			PeerAccess::Refused
 		);
 		assert_eq!(peer_access("query:grants.unlisted"), PeerAccess::Refused);
+		assert_eq!(peer_access("query:unknown.new_op"), PeerAccess::Refused);
 		assert_eq!(peer_access("query:clients.list"), PeerAccess::Refused);
 		assert_eq!(
 			peer_access("action:clients.prompts.decide.input"),
@@ -586,54 +966,116 @@ mod tests {
 			peer_access("action:bindings.declare.input"),
 			PeerAccess::Refused
 		);
+		assert_eq!(
+			peer_access("query:agent.enumerate_directory"),
+			PeerAccess::GrantEnumeration
+		);
+		assert_eq!(
+			peer_access("validate:agent.enumerate_directory"),
+			PeerAccess::Refused
+		);
 	}
 
 	#[test]
-	fn other_ops_stay_open_to_peers() {
+	fn legacy_ops_require_legacy_trust_rather_than_open() {
 		for method in [
 			"query:grants.list",
+			"query:grants.audit",
+			"query:grants.setup",
 			"query:agent.stat",
 			"action:files.copy.input",
+			"validate:files.copy",
+			"preview:files.copy",
 			"query:core.status",
-			"validate:files.undo",
+			"query:search.grep",
 		] {
-			assert_eq!(peer_access(method), PeerAccess::Open, "{method}");
+			assert_eq!(peer_access(method), PeerAccess::LegacyTrusted, "{method}");
 		}
+		assert_eq!(peer_access("validate:files.undo"), PeerAccess::Refused);
 	}
 
-	/// Fails when an op under a guarded prefix is registered without a
-	/// decision about peers, so a new grant or agent op cannot slip through.
+	/// Route-coverage gate: fails whenever any Wire action, query, validate, or
+	/// preview method is registered without an explicit classification for peers.
 	#[test]
-	fn every_registered_grant_or_agent_op_is_classified() {
-		let classified: Vec<&str> = PEER_REFUSED
-			.iter()
-			.chain(PEER_AGENT_WRITES)
-			.chain(PEER_GRANT_READS)
-			.copied()
-			.collect();
-		for method in registered() {
-			let name = op_name(method);
-			let guarded = PEER_GUARDED_PREFIXES
-				.iter()
-				.any(|prefix| name.starts_with(prefix));
-			assert!(
-				!guarded || classified.contains(&name),
-				"{method} is not classified for peers in remote_ops.rs"
-			);
-		}
-	}
-
-	/// Fails when a listed op is renamed or removed, so the lists cannot
-	/// drift into naming nothing.
-	#[test]
-	fn every_listed_op_is_registered() {
-		let names: Vec<&str> = registered().into_iter().map(op_name).collect();
+	fn every_registered_wire_method_is_explicitly_classified() {
+		let mut seen = std::collections::HashSet::new();
 		for name in PEER_REFUSED
 			.iter()
 			.chain(PEER_AGENT_WRITES)
 			.chain(PEER_GRANT_READS)
+			.chain(PEER_LEGACY_TRUSTED_OPS)
 		{
-			assert!(names.contains(name), "{name} is listed but not registered");
+			assert!(
+				seen.insert(*name),
+				"{name} appears in multiple peer classes"
+			);
+		}
+
+		for method in registered() {
+			let name = op_name(method);
+			let closed_prefix = PEER_CLOSED_PREFIXES
+				.iter()
+				.any(|prefix| name.starts_with(prefix));
+			assert!(
+				closed_prefix || seen.contains(name),
+				"wire method {method} ({name}) has no explicit peer policy in remote_ops.rs"
+			);
+		}
+	}
+
+	/// Fails when a listed op is renamed or removed, so the lists cannot drift.
+	#[test]
+	fn every_listed_op_is_registered() {
+		let names: std::collections::HashSet<&str> =
+			registered().into_iter().map(op_name).collect();
+		let missing: Vec<&str> = PEER_REFUSED
+			.iter()
+			.chain(PEER_AGENT_WRITES)
+			.chain(PEER_GRANT_READS)
+			.chain(PEER_LEGACY_TRUSTED_OPS)
+			.copied()
+			.filter(|name| !names.contains(name))
+			.collect();
+		assert!(
+			missing.is_empty(),
+			"ops listed in remote_ops.rs but not registered: {:?}",
+			missing
+		);
+	}
+
+	/// Route-coverage gate across all registered networking ALPN protocols.
+	#[test]
+	fn every_registered_alpn_has_explicit_peer_policy() {
+		use crate::service::network::core::{
+			AlpnPeerPolicy, BYTERANGE_ALPN, DOWNLOAD_ALPN, FILE_TRANSFER_ALPN, JOB_ACTIVITY_ALPN,
+			MESSAGING_ALPN, PAIRING_ALPN, REGISTERED_ALPN_POLICIES, REMOTE_OPS_ALPN, SYNC_ALPN,
+		};
+
+		let expected = [
+			PAIRING_ALPN,
+			FILE_TRANSFER_ALPN,
+			MESSAGING_ALPN,
+			SYNC_ALPN,
+			JOB_ACTIVITY_ALPN,
+			BYTERANGE_ALPN,
+			DOWNLOAD_ALPN,
+			REMOTE_OPS_ALPN,
+		];
+		for alpn in expected {
+			assert!(
+				REGISTERED_ALPN_POLICIES.iter().any(|(a, _)| *a == alpn),
+				"ALPN {:?} missing from REGISTERED_ALPN_POLICIES",
+				String::from_utf8_lossy(alpn)
+			);
+		}
+		assert_eq!(REGISTERED_ALPN_POLICIES.len(), expected.len());
+		for (alpn, policy) in REGISTERED_ALPN_POLICIES {
+			match *alpn {
+				PAIRING_ALPN => assert_eq!(*policy, AlpnPeerPolicy::PairingOpen),
+				REMOTE_OPS_ALPN => assert_eq!(*policy, AlpnPeerPolicy::ControlAndPerOpPolicy),
+				MESSAGING_ALPN => assert_eq!(*policy, AlpnPeerPolicy::ControlAndLegacyData),
+				_ => assert_eq!(*policy, AlpnPeerPolicy::LegacyTrustedOnly),
+			}
 		}
 	}
 }

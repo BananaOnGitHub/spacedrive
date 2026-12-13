@@ -32,6 +32,12 @@ pub struct PairedDeviceInfo {
 
 	/// Whether the device may call the agent write ops on this one
 	pub allow_remote_agent_writes: bool,
+	/// Effective owner-local data-access policy evaluated fail-closed.
+	#[serde(default)]
+	pub data_access_mode: crate::service::network::device::PeerDataAccessMode,
+	/// Current pairing incarnation for this paired device, if present.
+	#[serde(default)]
+	pub pairing_incarnation: Option<Uuid>,
 }
 
 /// Output from listing paired devices

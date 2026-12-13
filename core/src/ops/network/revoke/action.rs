@@ -70,6 +70,11 @@ impl CoreAction for DeviceRevokeAction {
 			}
 		}
 
+		context
+			.peer_data_access
+			.close_and_drain_for_device(self.device_id, None)
+			.await;
+
 		// Remove from all library databases (if requested)
 		if self.remove_from_library {
 			tracing::info!(

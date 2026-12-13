@@ -7,7 +7,7 @@ use std::{path::Path, sync::Arc};
 use chrono::Utc;
 use helpers::*;
 use sd_core::{
-	infra::action::LibraryAction,
+	infra::{action::LibraryAction, api::Caller, daemon::rpc::execute_json_operation_with_context},
 	ops::grants::{
 		create::{CreateGrantAction, CreateGrantInput},
 		GrantCap,
@@ -29,10 +29,11 @@ async fn fixture() -> anyhow::Result<(IndexingHarness, RemoteOpsProtocolHandler,
 		.build()
 		.await?;
 	let context = harness.core.context.clone();
-	let registry = DeviceRegistry::new(
+	let registry = DeviceRegistry::new_with_policy(
 		context.device_manager.clone(),
 		context.key_manager.clone(),
 		Arc::new(SilentLogger),
+		context.peer_data_access().clone(),
 	);
 	let peer = Uuid::now_v7();
 	registry
@@ -154,7 +155,9 @@ async fn live_pages_empty_types_unicode_replay_and_revocation() -> anyhow::Resul
 	}
 	assert_eq!(names.len(), 603);
 	assert!(names.contains(".雪-😀"));
-	let audit = handler
+	// Grant-only peers cannot query grant audit history remotely; inspect
+	// the owner's local audit log instead.
+	let peer_audit = handler
 		.respond_call(
 			peer,
 			"query:grants.audit".into(),
@@ -162,9 +165,20 @@ async fn live_pages_empty_types_unicode_replay_and_revocation() -> anyhow::Resul
 			json!({"grant_id":grant_id,"limit":100}),
 		)
 		.await;
-	let RemoteOpResponse::Ok(audit) = audit else {
-		panic!("audit query failed");
-	};
+	assert!(
+		matches!(peer_audit, RemoteOpResponse::Err(_)),
+		"{peer_audit:?}"
+	);
+	let audit = execute_json_operation_with_context(
+		"query:grants.audit",
+		Some(lib),
+		json!({"grant_id":grant_id,"limit":100}),
+		&h.core.context,
+		Caller::Local,
+		None,
+	)
+	.await
+	.map_err(anyhow::Error::msg)?;
 	assert!(audit["entries"]
 		.as_array()
 		.unwrap()
@@ -219,8 +233,8 @@ async fn credentials_names_boundaries_and_replacement_fail_closed() -> anyhow::R
 	let (_, token) = grant(&h, dir.path()).await?;
 	let lib = h.library.id();
 	assert_eq!(
-		call(&handler, Uuid::new_v4(), lib, source, &token, open(&[])).await["code"],
-		"Unauthorized"
+		call(&handler, Uuid::new_v4(), lib, source, &token, open(&[])).await["rpc_error"],
+		true
 	);
 	for bad in ["", "sdg_invalid"] {
 		assert_eq!(

@@ -40,7 +40,9 @@ use sd_core::{
 	},
 	service::network::{
 		core::{DOWNLOAD_ALPN, FILE_TRANSFER_ALPN},
-		device::{DeviceInfo, DeviceRegistry, DeviceType, PairingType, SessionKeys},
+		device::{
+			DeviceInfo, DeviceRegistry, DeviceType, PairingType, PeerDataAccessMode, SessionKeys,
+		},
 		protocol::{
 			download::{
 				read_frame, write_frame, DownloadErrorCode, DownloadProtocolHandler,
@@ -221,10 +223,11 @@ impl TestRemotePeer {
 			key_manager.clone(),
 			data_dir,
 		));
-		let registry = Arc::new(RwLock::new(DeviceRegistry::new(
+		let registry = Arc::new(RwLock::new(DeviceRegistry::new_with_policy(
 			device_manager,
 			key_manager,
 			Arc::new(SilentLogger),
+			context.peer_data_access().clone(),
 		)));
 		let mut legacy_handler = FileTransferProtocolHandler::new_default(Arc::new(SilentLogger));
 		legacy_handler.set_device_registry(registry.clone());
@@ -359,6 +362,11 @@ impl TestRemotePeer {
 			)
 			.await
 			.expect("pair receiver on sender");
+		let sender_policy = self.registry.read().await.policy_controller().clone();
+		sender_policy
+			.set_mode(receiver_device_id, PeerDataAccessMode::LegacyTrusted)
+			.await
+			.expect("opt receiver into legacy_trusted");
 
 		networking
 			.device_registry()
@@ -393,6 +401,11 @@ impl TestRemotePeer {
 			)
 			.await
 			.expect("pair sender on receiver");
+		core.context
+			.peer_data_access()
+			.set_mode(self.device_id, PeerDataAccessMode::LegacyTrusted)
+			.await
+			.expect("opt sender into legacy_trusted");
 
 		let lib = core
 			.libraries

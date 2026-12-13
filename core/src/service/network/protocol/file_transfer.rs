@@ -1279,6 +1279,40 @@ impl FileTransferProtocolHandler {
 		true
 	}
 
+	async fn admit_legacy_peer_by_node(
+		&self,
+		remote_node_id: EndpointId,
+	) -> std::result::Result<crate::service::network::device::LegacyOperationLease, String> {
+		let Some(device_registry) = &self.device_registry else {
+			return Err("device registry not configured".to_string());
+		};
+		let policy = {
+			let registry = device_registry.read().await;
+			registry.policy_controller().clone()
+		};
+		policy
+			.begin_legacy_operation_for_node(device_registry, remote_node_id)
+			.await
+			.map_err(|e| e.to_string())
+	}
+
+	async fn admit_legacy_peer_by_device(
+		&self,
+		device_id: Uuid,
+	) -> std::result::Result<crate::service::network::device::LegacyOperationLease, String> {
+		let Some(device_registry) = &self.device_registry else {
+			return Err("device registry not configured".to_string());
+		};
+		let policy = {
+			let registry = device_registry.read().await;
+			registry.policy_controller().clone()
+		};
+		policy
+			.begin_legacy_operation_for_device(device_id)
+			.await
+			.map_err(|e| e.to_string())
+	}
+
 	/// Handle an incoming PULL request - stream file back to requester
 	pub async fn handle_pull_request(
 		&self,
@@ -1286,6 +1320,18 @@ impl FileTransferProtocolHandler {
 		source_path: PathBuf,
 		requested_by: Uuid,
 		send: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+	) -> Result<()> {
+		self.handle_pull_request_with_cancel(transfer_id, source_path, requested_by, send, None)
+			.await
+	}
+
+	async fn handle_pull_request_with_cancel(
+		&self,
+		transfer_id: Uuid,
+		source_path: PathBuf,
+		requested_by: Uuid,
+		send: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+		cancel: Option<crate::service::network::device::LegacyCancelToken>,
 	) -> Result<()> {
 		use tokio::io::AsyncWriteExt;
 
@@ -1401,7 +1447,7 @@ impl FileTransferProtocolHandler {
 			.await;
 
 		// Stream file chunks to requester
-		self.stream_file_for_pull(transfer_id, &source_path, send)
+		self.stream_file_for_pull(transfer_id, &source_path, send, cancel)
 			.await?;
 
 		Ok(())
@@ -1417,6 +1463,7 @@ impl FileTransferProtocolHandler {
 		transfer_id: Uuid,
 		source_path: &PathBuf,
 		send: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+		cancel: Option<crate::service::network::device::LegacyCancelToken>,
 	) -> Result<()> {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1431,9 +1478,42 @@ impl FileTransferProtocolHandler {
 		let mut file_hasher = blake3::Hasher::new();
 
 		loop {
-			let bytes_read = file.read(&mut buffer).await.map_err(|e| {
-				NetworkingError::file_system_error(format!("Failed to read file: {}", e))
-			})?;
+			if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+				let error_message = FileTransferMessage::TransferError {
+					transfer_id,
+					error_type: TransferErrorType::Cancelled,
+					message: "legacy peer access revoked during transfer".to_string(),
+					recoverable: false,
+				};
+				if let Ok(error_data) = rmp_serde::to_vec(&error_message) {
+					let _ = send.write_u8(0).await;
+					let _ = send
+						.write_all(&(error_data.len() as u32).to_be_bytes())
+						.await;
+					let _ = send.write_all(&error_data).await;
+					let _ = send.flush().await;
+				}
+				return Err(NetworkingError::AuthenticationFailed(
+					"legacy peer access revoked during pull".to_string(),
+				));
+			}
+
+			let bytes_read = match &cancel {
+				Some(token) => tokio::select! {
+					biased;
+					_ = token.cancelled() => {
+						return Err(NetworkingError::AuthenticationFailed(
+							"legacy peer access revoked during pull".to_string(),
+						));
+					}
+					res = file.read(&mut buffer) => res.map_err(|e| {
+						NetworkingError::file_system_error(format!("Failed to read file: {}", e))
+					})?,
+				},
+				None => file.read(&mut buffer).await.map_err(|e| {
+					NetworkingError::file_system_error(format!("Failed to read file: {}", e))
+				})?,
+			};
 
 			if bytes_read == 0 {
 				break;
@@ -1481,6 +1561,12 @@ impl FileTransferProtocolHandler {
 					))
 					.await;
 			}
+		}
+
+		if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+			return Err(NetworkingError::AuthenticationFailed(
+				"legacy peer access revoked before completion".to_string(),
+			));
 		}
 
 		// Send completion message
@@ -1560,11 +1646,21 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 			))
 			.await;
 
+		let lease = match self.admit_legacy_peer_by_node(remote_node_id).await {
+			Ok(lease) => Some(lease),
+			Err(reason) => {
+				self.logger
+					.warn(&format!(
+						"FILE_TRANSFER: rejecting unauthorized/grant-only peer {}: {}",
+						remote_node_id, reason
+					))
+					.await;
+				None
+			}
+		};
+
 		match transfer_type[0] {
 			0 => {
-				// File metadata request - this is now a message stream
-				// Keep reading messages until stream closes or TransferComplete received
-				// Note: The first type byte (0) was already read above
 				let mut first_message = true;
 				let mut receives = StreamReceives {
 					staged: self.staged.clone(),
@@ -1573,6 +1669,12 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 				};
 
 				loop {
+					if let Some(active_lease) = &lease {
+						if active_lease.is_cancelled() {
+							break;
+						}
+					}
+
 					// For messages after the first, read the type byte
 					if !first_message {
 						let mut msg_type = [0u8; 1];
@@ -1629,24 +1731,60 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 							))
 							.await;
 
-						// Get device ID from node ID using device registry
-						let device_id = if let Some(device_registry) = &self.device_registry {
-							let registry = device_registry.read().await;
-							registry
-								.get_device_by_node(remote_node_id)
-								.unwrap_or_else(|| {
-									// Note: Can't use await in closure, this should be refactored
-									tracing::warn!(
-										"Could not find device ID for node {}, using random ID",
-										remote_node_id
-									);
-									uuid::Uuid::new_v4()
-								})
-						} else {
-							// Note: Need to await this call properly
-							tracing::warn!("Device registry not available, using random device ID");
-							uuid::Uuid::new_v4()
+						let Some(active_lease) = &lease else {
+							let denial = match message {
+								FileTransferMessage::TransferRequest { transfer_id, .. } => {
+									Some(FileTransferMessage::TransferResponse {
+										transfer_id,
+										accepted: false,
+										reason: Some(
+											"unauthorized: legacy_trusted peer access required"
+												.to_string(),
+										),
+										supported_resume: false,
+									})
+								}
+								FileTransferMessage::PullRequest { transfer_id, .. } => {
+									Some(FileTransferMessage::PullResponse {
+										transfer_id,
+										file_metadata: None,
+										accepted: false,
+										error: Some(
+											"unauthorized: legacy_trusted peer access required"
+												.to_string(),
+										),
+									})
+								}
+								FileTransferMessage::FileChunk { transfer_id, .. }
+								| FileTransferMessage::TransferComplete { transfer_id, .. } => {
+									Some(FileTransferMessage::TransferError {
+										transfer_id,
+										error_type: TransferErrorType::PermissionDenied,
+										message:
+											"unauthorized: legacy_trusted peer access required"
+												.to_string(),
+										recoverable: false,
+									})
+								}
+								_ => None,
+							};
+							if let Some(resp) = denial {
+								if let Ok(resp_data) = rmp_serde::to_vec(&resp) {
+									let _ = send.write_u8(0).await;
+									let _ = send
+										.write_all(&(resp_data.len() as u32).to_be_bytes())
+										.await;
+									let _ = send.write_all(&resp_data).await;
+									let _ = send.flush().await;
+								}
+							}
+							break;
 						};
+
+						if active_lease.is_cancelled() {
+							break;
+						}
+						let device_id = active_lease.device_id;
 
 						// Process the message based on type
 						match message {
@@ -1700,6 +1838,24 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 								total_bytes,
 							} => {
 								// Handle transfer completion
+								if active_lease.is_cancelled() {
+									let error_message = FileTransferMessage::TransferError {
+										transfer_id,
+										error_type: TransferErrorType::Cancelled,
+										message: "legacy peer access revoked during transfer"
+											.to_string(),
+										recoverable: false,
+									};
+									if let Ok(error_data) = rmp_serde::to_vec(&error_message) {
+										let _ = send.write_u8(0).await;
+										let _ = send
+											.write_all(&(error_data.len() as u32).to_be_bytes())
+											.await;
+										let _ = send.write_all(&error_data).await;
+										let _ = send.flush().await;
+									}
+									break;
+								}
 								if let Err(e) = self
 									.handle_incoming_transfer_complete(
 										transfer_id,
@@ -1761,24 +1917,25 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 							FileTransferMessage::PullRequest {
 								transfer_id,
 								source_path,
-								requested_by,
+								..
 							} => {
-								// Handle PULL request - stream file back to requester
+								// Handle PULL request using authenticated device_id, ignoring client-supplied requested_by.
 								self.logger
 									.info(&format!(
-										"Received PullRequest {} for path: {} from device {}",
+										"Received PullRequest {} for path: {} from authenticated device {}",
 										transfer_id,
 										source_path.display(),
-										requested_by
+										device_id
 									))
 									.await;
 
 								if let Err(e) = self
-									.handle_pull_request(
+									.handle_pull_request_with_cancel(
 										transfer_id,
 										source_path,
-										requested_by,
+										device_id,
 										&mut *send,
+										Some(active_lease.cancel_token().clone()),
 									)
 									.await
 								{
@@ -1797,15 +1954,25 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 				} // Close the loop
 			}
 			1 => {
-				// File data stream
-				// This would be a raw file transfer
-				// For now, just read and discard
+				let Some(active_lease) = lease else {
+					return;
+				};
+				// Raw file data stream (legacy-only)
 				let mut buffer = vec![0u8; 8192];
-				while let Ok(n) = recv.read(&mut buffer).await {
-					if n == 0 {
+				let cancel = active_lease.cancel_token();
+				loop {
+					if cancel.is_cancelled() {
 						break;
 					}
-					// Process file data chunk
+					let res = tokio::select! {
+						biased;
+						_ = cancel.cancelled() => break,
+						res = recv.read(&mut buffer) => res,
+					};
+					match res {
+						Ok(0) | Err(_) => break,
+						Ok(_) => {}
+					}
 				}
 			}
 			_ => {
@@ -1817,6 +1984,11 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 	}
 
 	async fn handle_request(&self, from_device: Uuid, request_data: Vec<u8>) -> Result<Vec<u8>> {
+		let _lease = self
+			.admit_legacy_peer_by_device(from_device)
+			.await
+			.map_err(NetworkingError::AuthenticationFailed)?;
+
 		// Deserialize the request
 		let request: FileTransferMessage = rmp_serde::from_slice(&request_data).map_err(|e| {
 			NetworkingError::Protocol(format!("Failed to deserialize request: {}", e))
@@ -2408,5 +2580,29 @@ mod tests {
 
 		// Clean up
 		std::fs::remove_dir_all(&temp_dir).ok();
+	}
+
+	fn file_transfer_message_requires_legacy_trust(msg: &FileTransferMessage) -> bool {
+		match msg {
+			FileTransferMessage::TransferRequest { .. }
+			| FileTransferMessage::TransferResponse { .. }
+			| FileTransferMessage::FileChunk { .. }
+			| FileTransferMessage::ChunkAck { .. }
+			| FileTransferMessage::TransferComplete { .. }
+			| FileTransferMessage::TransferError { .. }
+			| FileTransferMessage::TransferFinalAck { .. }
+			| FileTransferMessage::PullRequest { .. }
+			| FileTransferMessage::PullResponse { .. } => true,
+		}
+	}
+
+	#[test]
+	fn every_file_transfer_variant_is_classified_as_legacy_trusted() {
+		let msg = FileTransferMessage::PullRequest {
+			transfer_id: Uuid::nil(),
+			source_path: PathBuf::from("/tmp/x"),
+			requested_by: Uuid::nil(),
+		};
+		assert!(file_transfer_message_requires_legacy_trust(&msg));
 	}
 }

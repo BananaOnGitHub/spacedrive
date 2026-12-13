@@ -78,6 +78,14 @@ async fn alice_restart_scenario() {
 		.await
 		.expect("Bob never connected");
 	println!("Alice: Pairing complete with device {}", receiver_id);
+	core.context
+		.peer_data_access()
+		.set_mode(
+			receiver_id,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
 
 	// Signal that pairing is complete
 	std::fs::write("/tmp/spacedrive-restart-test/alice_paired.txt", "paired").unwrap();
@@ -311,10 +319,18 @@ async fn bob_restart_scenario() {
 
 	// Wait for pairing to complete
 	println!("Bob: Waiting for pairing to complete...");
-	wait_for_connected_device(&core, Duration::from_secs(30))
+	let alice_id = wait_for_connected_device(&core, Duration::from_secs(30))
 		.await
 		.expect("Bob: Pairing timeout - no devices connected");
 	println!("Bob: Pairing completed!");
+	core.context
+		.peer_data_access()
+		.set_mode(
+			alice_id,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
 
 	// Wait for Alice to finish pairing
 	wait_for_file(
@@ -581,6 +597,14 @@ async fn alice_kill_receive_scenario() {
 	let receiver_id = wait_for_paired_device(&core, Duration::from_secs(45))
 		.await
 		.expect("Alice: Bob never connected");
+	core.context
+		.peer_data_access()
+		.set_mode(
+			receiver_id,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
 	wait_for_file(kill_marker("bob_paired.txt"), Duration::from_secs(60))
 		.await
 		.expect("Alice: Bob never confirmed pairing");
@@ -683,9 +707,17 @@ async fn bob_kill_receive_scenario() {
 		.await
 		.unwrap()
 		.unwrap();
-		wait_for_paired_device(&core, Duration::from_secs(30))
+		let alice_id = wait_for_paired_device(&core, Duration::from_secs(30))
 			.await
 			.expect("Bob: pairing timeout");
+		core.context
+			.peer_data_access()
+			.set_mode(
+				alice_id,
+				sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+			)
+			.await
+			.unwrap();
 		std::fs::write(kill_marker("bob_paired.txt"), "paired").unwrap();
 	} else {
 		std::fs::write(kill_marker("bob_restarted.txt"), "restarted").unwrap();

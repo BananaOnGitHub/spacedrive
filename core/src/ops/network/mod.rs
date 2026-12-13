@@ -1,6 +1,7 @@
 //! Network and device pairing operations
 
 pub mod agent_writes;
+pub mod data_access;
 pub mod devices;
 pub mod pair;
 pub mod revoke;
@@ -12,6 +13,7 @@ pub mod sync_setup;
 
 // Re-exports for convenience
 pub use agent_writes::*;
+pub use data_access::*;
 pub use devices::*;
 pub use pair::*;
 pub use revoke::*;

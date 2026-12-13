@@ -328,6 +328,16 @@ impl RemoteTransferStrategy {
 			source, dest_device_slug, dest_device_id
 		);
 
+		let policy = library.core_context().peer_data_access.clone();
+		let lease = policy
+			.begin_legacy_operation_for_device(dest_device_id)
+			.await
+			.map_err(|err| {
+				anyhow::anyhow!(
+					"legacy PUSH egress to device {dest_device_id} denied under peer data-access policy: {err}"
+				)
+			})?;
+
 		let networking = ctx
 			.networking_service()
 			.ok_or_else(|| anyhow::anyhow!("Networking service not available"))?;
@@ -410,6 +420,7 @@ impl RemoteTransferStrategy {
 			file_metadata,
 			ctx,
 			progress_callback,
+			lease.cancel_token(),
 		)
 		.await;
 
@@ -1201,6 +1212,7 @@ async fn stream_file_data<'a>(
 	file_metadata: crate::service::network::protocol::FileMetadata,
 	ctx: &JobContext<'a>,
 	progress_callback: Option<&ProgressCallback<'a>>,
+	cancel: &crate::service::network::device::LegacyCancelToken,
 ) -> Result<()> {
 	use blake3::Hasher;
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1295,8 +1307,23 @@ async fn stream_file_data<'a>(
 
 	loop {
 		ctx.check_interrupt().await?;
+		if cancel.is_cancelled() {
+			anyhow::bail!(
+				"legacy PUSH transfer to device {} aborted by peer policy downgrade",
+				destination_device_id
+			);
+		}
 
-		let bytes_read = file.read(&mut buffer).await?;
+		let bytes_read = tokio::select! {
+			biased;
+			_ = cancel.cancelled() => {
+				anyhow::bail!(
+					"legacy PUSH transfer to device {} aborted by peer policy downgrade",
+					destination_device_id
+				);
+			}
+			res = file.read(&mut buffer) => res?,
+		};
 		if bytes_read == 0 {
 			break;
 		}
@@ -1362,6 +1389,13 @@ async fn stream_file_data<'a>(
 		"All {} chunks sent, sending completion message",
 		chunk_index
 	));
+
+	if cancel.is_cancelled() {
+		anyhow::bail!(
+			"legacy PUSH transfer to device {} aborted before completion",
+			destination_device_id
+		);
+	}
 
 	// Full blake3 of the sent bytes; the receiver hashes the landed file the same way.
 	let final_checksum = file_hasher.finalize().to_hex().to_string();

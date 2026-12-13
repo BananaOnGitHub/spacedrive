@@ -2189,6 +2189,24 @@ export type DeviceAgentWritesOutput = { device_id: string;
  */
 allow: boolean };
 
+export type DeviceDataAccessInput = { 
+/**
+ * Target paired device UUID.
+ */
+device_id: string; 
+/**
+ * Owner-selected data-access classification for this peer.
+ */
+mode: PeerDataAccessMode };
+
+export type DeviceDataAccessOutput = { device_id: string; mode: PeerDataAccessMode; endpoint_id: string | null; pairing_incarnation: string | null; updated_at: string | null; legacy_trusted_bound: boolean };
+
+export type DeviceDataAccessQueryInput = { 
+/**
+ * Paired device UUID to inspect.
+ */
+device_id: string };
+
 export type DeviceDebugInfo = { uuid: string; name: string; sync_enabled: boolean; has_node_id: boolean; node_id: string | null };
 
 /**
@@ -6075,7 +6093,15 @@ lastSeen: string;
 /**
  * Whether the device may call the agent write ops on this one
  */
-allowRemoteAgentWrites: boolean };
+allowRemoteAgentWrites: boolean; 
+/**
+ * Effective owner-local data-access policy evaluated fail-closed.
+ */
+dataAccessMode?: PeerDataAccessMode; 
+/**
+ * Current pairing incarnation for this paired device, if present.
+ */
+pairingIncarnation?: string | null };
 
 export type PairingSessionSummary = { id: string; state: SerializablePairingState; remote_device_id: string | null; expires_at: string | null };
 
@@ -6175,6 +6201,23 @@ export type PathWatcherState = "active" | "inactive" | "unavailable";
  * Per-peer activity information
  */
 export type PeerActivity = { deviceId: string; deviceName: string; isOnline: boolean; lastSeen: string; entriesReceived: number; bytesReceived: number; bytesSent: number; watermarkLagMs: number | null };
+
+/**
+ * Owner-side data-access classification for a paired device.
+ */
+export type PeerDataAccessMode = 
+/**
+ * Strict default: peer may use pairing/control traffic and explicitly
+ * supported grant-authorized enumeration, while all legacy tokenless data
+ * reads/writes, transfers, sync, and automatic egress are denied.
+ */
+"grant_only" | 
+/**
+ * Explicit owner opt-in retaining legacy paired-device data access, bound
+ * to the authenticated device UUID, Iroh `EndpointId`, and pairing
+ * incarnation.
+ */
+"legacy_trusted";
 
 export type PendingDirStatus = "staged" | "pending" | "in_progress" | "completed" | "incomplete" | "excluded" | "stale_prior_pass" | "superseded";
 
@@ -9643,6 +9686,7 @@ export type CoreAction =
   |  { type: 'mounts.trace_set'; input: MountsTraceSetInput; output: MountsTraceSetOutput }
   |  { type: 'navigation.set_focus'; input: SetNavigationFocusInput; output: SetNavigationFocusOutput }
   |  { type: 'network.device.agent_writes'; input: DeviceAgentWritesInput; output: DeviceAgentWritesOutput }
+  |  { type: 'network.device.data_access'; input: DeviceDataAccessInput; output: DeviceDataAccessOutput }
   |  { type: 'network.device.revoke'; input: DeviceRevokeInput; output: DeviceRevokeOutput }
   |  { type: 'network.pair.cancel'; input: PairCancelInput; output: PairCancelOutput }
   |  { type: 'network.pair.confirmProxy'; input: PairConfirmProxyInput; output: PairConfirmProxyOutput }
@@ -9799,6 +9843,7 @@ export type CoreQuery =
   |  { type: 'mounts.replication_status'; input: MountsReplicationStatusInput; output: ReplicationStatus }
   |  { type: 'mounts.status'; input: MountsStatusInput; output: MountsStatus }
   |  { type: 'navigation.focus'; input: NavigationFocusInput; output: NavigationFocusOutput }
+  |  { type: 'network.device.data_access.get'; input: DeviceDataAccessQueryInput; output: DeviceDataAccessOutput }
   |  { type: 'network.devices.list'; input: ListPairedDevicesInput; output: ListPairedDevicesOutput }
   |  { type: 'network.pair.status'; input: PairStatusQueryInput; output: PairStatusOutput }
   |  { type: 'network.pair.vouching_session'; input: VouchingSessionInput; output: VouchingSessionOutput }
@@ -9968,6 +10013,7 @@ export const WIRE_METHODS = {
     'mounts.trace_set': 'action:mounts.trace_set.input',
     'navigation.set_focus': 'action:navigation.set_focus.input',
     'network.device.agent_writes': 'action:network.device.agent_writes.input',
+    'network.device.data_access': 'action:network.device.data_access.input',
     'network.device.revoke': 'action:network.device.revoke.input',
     'network.pair.cancel': 'action:network.pair.cancel.input',
     'network.pair.confirmProxy': 'action:network.pair.confirmProxy.input',
@@ -10124,6 +10170,7 @@ export const WIRE_METHODS = {
     'mounts.replication_status': 'query:mounts.replication_status',
     'mounts.status': 'query:mounts.status',
     'navigation.focus': 'query:navigation.focus',
+    'network.device.data_access.get': 'query:network.device.data_access.get',
     'network.devices.list': 'query:network.devices.list',
     'network.pair.status': 'query:network.pair.status',
     'network.pair.vouching_session': 'query:network.pair.vouching_session',

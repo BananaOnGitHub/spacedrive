@@ -1254,7 +1254,7 @@ impl PairingProtocolHandler {
 		};
 
 		if accepted {
-			{
+			let policy_controller = {
 				let mut registry = self.device_registry.write().await;
 				registry
 					.complete_pairing(
@@ -1267,7 +1267,20 @@ impl PairingProtocolHandler {
 						Some(chrono::Utc::now()),
 					)
 					.await?;
-			}
+				registry.policy_controller().clone()
+			};
+
+			policy_controller
+				.close_and_drain_for_device(
+					pending.vouchee_device_info.device_id,
+					pending
+						.vouchee_device_info
+						.network_fingerprint
+						.node_id
+						.parse()
+						.ok(),
+				)
+				.await;
 
 			if let Some(node_id) = voucher_node_id {
 				let response = PairingMessage::ProxyPairingResponse {
@@ -1443,18 +1456,28 @@ impl PairingProtocolHandler {
 				))
 				.await;
 
-				let mut registry = self.device_registry.write().await;
-				registry
-					.complete_pairing(
+				let policy_controller = {
+					let mut registry = self.device_registry.write().await;
+					registry
+						.complete_pairing(
+							vouchee_device_info.device_id,
+							vouchee_device_info.clone(),
+							proxied_session_keys.clone(),
+							None,
+							crate::service::network::device::PairingType::Proxied,
+							Some(voucher_device_id),
+							Some(chrono::Utc::now()),
+						)
+						.await?;
+					registry.policy_controller().clone()
+				};
+
+				policy_controller
+					.close_and_drain_for_device(
 						vouchee_device_info.device_id,
-						vouchee_device_info.clone(),
-						proxied_session_keys.clone(),
-						None,
-						crate::service::network::device::PairingType::Proxied,
-						Some(voucher_device_id),
-						Some(chrono::Utc::now()),
+						vouchee_device_info.network_fingerprint.node_id.parse().ok(),
 					)
-					.await?;
+					.await;
 			}
 
 			let accepting_device_id = self.get_device_info().await?.device_id;
@@ -1603,18 +1626,33 @@ impl PairingProtocolHandler {
 	) -> Result<()> {
 		for accepted in accepted_by {
 			let device_id = accepted.device_info.device_id;
-			let mut registry = self.device_registry.write().await;
-			registry
-				.complete_pairing(
+			let policy_controller = {
+				let mut registry = self.device_registry.write().await;
+				registry
+					.complete_pairing(
+						device_id,
+						accepted.device_info.clone(),
+						accepted.session_keys.clone(),
+						None,
+						crate::service::network::device::PairingType::Proxied,
+						Some(voucher_device_id),
+						Some(chrono::Utc::now()),
+					)
+					.await?;
+				registry.policy_controller().clone()
+			};
+
+			policy_controller
+				.close_and_drain_for_device(
 					device_id,
-					accepted.device_info.clone(),
-					accepted.session_keys.clone(),
-					None,
-					crate::service::network::device::PairingType::Proxied,
-					Some(voucher_device_id),
-					Some(chrono::Utc::now()),
+					accepted
+						.device_info
+						.network_fingerprint
+						.node_id
+						.parse()
+						.ok(),
 				)
-				.await?;
+				.await;
 		}
 
 		if !rejected_by.is_empty() {

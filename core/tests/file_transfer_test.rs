@@ -120,6 +120,14 @@ async fn alice_file_transfer_scenario() {
 		.await
 		.expect("Alice: Pairing timeout - Bob not connected");
 	println!("Alice: Bob connected! Device ID: {}", receiver_id);
+	core.context
+		.peer_data_access()
+		.set_mode(
+			receiver_id,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
 
 	// Bob's marker says his registry holds Alice too, so the transfer cannot
 	// race his side of the pairing.
@@ -360,10 +368,18 @@ async fn bob_file_transfer_scenario() {
 
 	// Wait for pairing completion
 	println!("Bob: Waiting for pairing to complete...");
-	wait_for_paired_device(&core, Duration::from_secs(30))
+	let alice_id = wait_for_paired_device(&core, Duration::from_secs(30))
 		.await
 		.expect("Bob: Pairing timeout - no devices connected");
 	println!("Bob: Pairing completed successfully!");
+	core.context
+		.peer_data_access()
+		.set_mode(
+			alice_id,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
 
 	// Debug: Show Bob's view of connected devices
 	let bob_devices = core

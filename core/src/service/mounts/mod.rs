@@ -227,6 +227,19 @@ fn spawn_sync(context: &Arc<CoreContext>, device_id: uuid::Uuid, label: String) 
 	}
 	let context = context.clone();
 	tokio::spawn(async move {
+		if !context
+			.peer_data_access
+			.evaluate_for_device(device_id)
+			.await
+			.is_ok_and(|ev| {
+				ev.mode == crate::service::network::device::PeerDataAccessMode::LegacyTrusted
+			}) {
+			tracing::debug!(
+				%device_id,
+				"skipping automatic peer replication for restricted peer"
+			);
+			return;
+		}
 		match peer::sync_device(&context, device_id, label.clone()).await {
 			Ok(count) if count > 0 => {}
 			Ok(_) => tracing::debug!("auto peer sync with {label}: no sources"),

@@ -155,6 +155,14 @@ async fn alice_pull_source_scenario() {
 		.await
 		.expect("Alice: Pairing timeout - Bob not connected");
 	println!("Alice: Bob connected! Device: {}", bob_id);
+	core.context
+		.peer_data_access()
+		.set_mode(
+			bob_id,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
 
 	// Write ready signal for Bob
 	std::fs::write("/tmp/spacedrive-pull-test/alice_ready.txt", "ready").unwrap();
@@ -259,6 +267,14 @@ async fn bob_pull_receiver_scenario() {
 		.await
 		.expect("Bob: Pairing timeout - no devices connected");
 	println!("Bob: Pairing completed! Connected to {}", alice_id);
+	core.context
+		.peer_data_access()
+		.set_mode(
+			alice_id,
+			sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+		)
+		.await
+		.unwrap();
 
 	// Wait for Alice to be ready
 	println!("Bob: Waiting for Alice to be ready...");

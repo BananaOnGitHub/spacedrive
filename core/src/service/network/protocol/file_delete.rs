@@ -18,6 +18,9 @@ pub struct FileDeleteProtocolHandler {
 	context: Option<Arc<crate::context::CoreContext>>,
 	/// Allowed paths for file deletions (for testing and static config)
 	allowed_paths: std::sync::Arc<std::sync::RwLock<Vec<std::path::PathBuf>>>,
+	/// Optional device registry for peer authentication and data-access policy
+	device_registry:
+		Option<Arc<tokio::sync::RwLock<crate::service::network::device::DeviceRegistry>>>,
 }
 
 impl FileDeleteProtocolHandler {
@@ -26,6 +29,7 @@ impl FileDeleteProtocolHandler {
 		Self {
 			context: None,
 			allowed_paths: Default::default(),
+			device_registry: None,
 		}
 	}
 
@@ -34,7 +38,16 @@ impl FileDeleteProtocolHandler {
 		Self {
 			context: Some(context),
 			allowed_paths: Default::default(),
+			device_registry: None,
 		}
+	}
+
+	/// Attach device registry for peer policy checks.
+	pub fn set_device_registry(
+		&mut self,
+		device_registry: Arc<tokio::sync::RwLock<crate::service::network::device::DeviceRegistry>>,
+	) {
+		self.device_registry = Some(device_registry);
 	}
 
 	/// Set context after creation
@@ -270,12 +283,30 @@ impl super::ProtocolHandler for FileDeleteProtocolHandler {
 		&self,
 		mut send: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
 		mut recv: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
-		_remote_node_id: EndpointId,
+		remote_node_id: EndpointId,
 	) {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+		let Some(device_registry) = &self.device_registry else {
+			return;
+		};
+		let policy = {
+			let registry = device_registry.read().await;
+			registry.policy_controller().clone()
+		};
+		let lease = match policy
+			.begin_legacy_operation_for_node(device_registry, remote_node_id)
+			.await
+		{
+			Ok(lease) => lease,
+			Err(_) => return,
+		};
+
 		// Simple request-response over streams
 		loop {
+			if lease.is_cancelled() {
+				break;
+			}
 			// Read message length (4 bytes)
 			let mut len_buf = [0u8; 4];
 			match recv.read_exact(&mut len_buf).await {
@@ -294,8 +325,10 @@ impl super::ProtocolHandler for FileDeleteProtocolHandler {
 			// Deserialize and handle
 			match rmp_serde::from_slice::<FileDeleteMessage>(&msg_buf) {
 				Ok(message) => {
-					// Get device ID (simplified - in production would resolve from node_id)
-					let device_id = Uuid::nil();
+					if lease.is_cancelled() {
+						break;
+					}
+					let device_id = lease.device_id;
 
 					// Handle the delete request
 					let response = match self.handle_delete_request(device_id, message).await {
@@ -334,6 +367,24 @@ impl super::ProtocolHandler for FileDeleteProtocolHandler {
 	}
 
 	async fn handle_request(&self, from_device: Uuid, request_data: Vec<u8>) -> Result<Vec<u8>> {
+		let Some(device_registry) = &self.device_registry else {
+			return Err(NetworkingError::AuthenticationFailed(
+				"device registry not configured for file_delete".to_string(),
+			));
+		};
+		let policy = {
+			let registry = device_registry.read().await;
+			registry.policy_controller().clone()
+		};
+		let _lease = policy
+			.begin_legacy_operation_for_device(from_device)
+			.await
+			.map_err(|err| {
+				NetworkingError::AuthenticationFailed(format!(
+					"legacy_trusted peer access required: {err}"
+				))
+			})?;
+
 		let message: FileDeleteMessage = rmp_serde::from_slice(&request_data)
 			.map_err(|e| NetworkingError::Protocol(format!("Failed to deserialize: {}", e)))?;
 

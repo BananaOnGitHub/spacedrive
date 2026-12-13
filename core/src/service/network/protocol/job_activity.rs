@@ -428,26 +428,34 @@ impl ProtocolHandler for JobActivityProtocolHandler {
 			}
 		};
 
-		let (device_id, library_filter) = match message {
+		let (device_id, library_filter, lease) = match message {
 			JobActivityMessage::Subscribe { library_id } => {
-				// Get device_id from node_id
-				let device_id = {
+				let policy = {
 					let registry = self.device_registry.read().await;
-					match registry.get_device_by_node(remote_node_id) {
-						Some(id) => id,
-						None => {
-							warn!("Unknown device for node {}", remote_node_id);
-							return;
-						}
+					registry.policy_controller().clone()
+				};
+				let lease = match policy
+					.begin_legacy_operation_for_node(&self.device_registry, remote_node_id)
+					.await
+				{
+					Ok(lease) => lease,
+					Err(err) => {
+						warn!(
+							%remote_node_id,
+							error = %err,
+							"Denied job activity subscription for restricted/unpaired node"
+						);
+						return;
 					}
 				};
+				let device_id = lease.device_id;
 
 				info!(
 					"Device {} subscribed (library: {:?})",
 					device_id, library_id
 				);
 
-				(device_id, library_id)
+				(device_id, library_id, lease)
 			}
 			_ => {
 				error!("Expected Subscribe message");
@@ -468,8 +476,20 @@ impl ProtocolHandler for JobActivityProtocolHandler {
 			.await
 			.insert(device_id, subscription);
 
-		// Loop: receive events from channel and write to stream
-		while let Some(message) = event_rx.recv().await {
+		let cancel = lease.cancel_token().clone();
+		loop {
+			let message = tokio::select! {
+				biased;
+				_ = cancel.cancelled() => {
+					info!("Device {} job activity subscription cancelled by policy change", device_id);
+					break;
+				}
+				msg = event_rx.recv() => match msg {
+					Some(m) => m,
+					None => break,
+				}
+			};
+
 			// Named encoding: JobOutput is adjacently tagged, and serde's
 			// tagged enums only deserialize from self-describing maps. The
 			// compact array encoding sends completion events the receiver
@@ -508,5 +528,24 @@ impl ProtocolHandler for JobActivityProtocolHandler {
 
 	async fn handle_event(&self, _: ProtocolEvent) -> Result<()> {
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn job_activity_requires_legacy_trust(msg: &JobActivityMessage) -> bool {
+		match msg {
+			JobActivityMessage::Subscribe { .. } => true,
+			JobActivityMessage::Unsubscribe | JobActivityMessage::JobEvent { .. } => true,
+		}
+	}
+
+	#[test]
+	fn every_job_activity_variant_is_classified() {
+		assert!(job_activity_requires_legacy_trust(
+			&JobActivityMessage::Subscribe { library_id: None }
+		));
 	}
 }

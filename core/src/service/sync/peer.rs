@@ -1100,6 +1100,15 @@ impl PeerSync {
 									);
 								}
 
+								// Never push watermark exchanges automatically to grant-only peers.
+								if !network.is_peer_sync_authorized(peer_id).await {
+									tracing::debug!(
+										peer_id = %peer_id,
+										"Skipping automatic watermark exchange for restricted peer"
+									);
+									continue;
+								}
+
 								// CRITICAL FIX: Actually trigger watermark exchange on reconnection
 								// This fixes the 20-minute idle bug where events die but no recovery happens
 								if let Err(e) = Self::trigger_watermark_exchange(

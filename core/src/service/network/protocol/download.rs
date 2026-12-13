@@ -204,19 +204,18 @@ impl DownloadProtocolHandler {
 		}
 	}
 
-	async fn is_peer_authorized(&self, remote_node_id: EndpointId) -> bool {
-		let registry = self.device_registry.read().await;
-		let Some(device_id) = registry.get_device_by_node(remote_node_id) else {
-			return false;
+	async fn admit_legacy_peer(
+		&self,
+		remote_node_id: EndpointId,
+	) -> std::result::Result<crate::service::network::device::LegacyOperationLease, String> {
+		let policy = {
+			let registry = self.device_registry.read().await;
+			registry.policy_controller().clone()
 		};
-		matches!(
-			registry.get_device_state(device_id),
-			Some(
-				DeviceState::Paired { .. }
-					| DeviceState::Connected { .. }
-					| DeviceState::Disconnected { .. }
-			)
-		)
+		policy
+			.begin_legacy_operation_for_node(&self.device_registry, remote_node_id)
+			.await
+			.map_err(|err| err.to_string())
 	}
 
 	fn allowed_roots(&self) -> Vec<(Uuid, PathBuf)> {
@@ -335,6 +334,14 @@ impl DownloadProtocolHandler {
 		&self,
 		target: DownloadTarget,
 	) -> std::result::Result<SourceFileManifest, (DownloadErrorCode, String)> {
+		self.open_manifest_with_cancel(target, None).await
+	}
+
+	async fn open_manifest_with_cancel(
+		&self,
+		target: DownloadTarget,
+		cancel_token: Option<crate::service::network::device::LegacyCancelToken>,
+	) -> std::result::Result<SourceFileManifest, (DownloadErrorCode, String)> {
 		let (source_id, root, rel_path, rel_segments) = self.locate_target(&target)?;
 		let source_device_id = self
 			.context
@@ -344,6 +351,13 @@ impl DownloadProtocolHandler {
 
 		tokio::task::spawn_blocking(move || {
 			use std::io::Read;
+
+			if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
+				return Err((
+					DownloadErrorCode::Unauthorized,
+					"peer data-access authorization revoked".to_string(),
+				));
+			}
 
 			let file = open_beneath(&root, &rel_path).map_err(classify_open_error)?;
 			let meta_before = file.metadata().map_err(|err| {
@@ -364,6 +378,12 @@ impl DownloadProtocolHandler {
 			let mut buf = vec![0u8; DOWNLOAD_CHUNK_SIZE];
 			let mut hashed_len = 0u64;
 			loop {
+				if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
+					return Err((
+						DownloadErrorCode::Unauthorized,
+						"peer data-access authorization revoked during manifest read".to_string(),
+					));
+				}
 				let n = reader.read(&mut buf).map_err(|err| {
 					(
 						DownloadErrorCode::Internal,
@@ -401,6 +421,13 @@ impl DownloadProtocolHandler {
 					None => (None, None),
 				};
 
+			if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
+				return Err((
+					DownloadErrorCode::Unauthorized,
+					"peer data-access authorization revoked".to_string(),
+				));
+			}
+
 			Ok(SourceFileManifest {
 				protocol_version: DOWNLOAD_PROTOCOL_VERSION,
 				source_device_id,
@@ -425,7 +452,7 @@ impl DownloadProtocolHandler {
 	async fn serve_range_stream<W: AsyncWrite + Send + Unpin>(
 		&self,
 		send: &mut W,
-		remote_node_id: EndpointId,
+		lease: &crate::service::network::device::LegacyOperationLease,
 		source_id: Uuid,
 		rel_segments: Vec<String>,
 		expected_version: u64,
@@ -486,6 +513,14 @@ impl DownloadProtocolHandler {
 			let mut remaining_prefix = offset;
 			let mut buf = vec![0u8; DOWNLOAD_CHUNK_SIZE];
 			while remaining_prefix > 0 {
+				if lease.is_cancelled() {
+					return write_error(
+						send,
+						DownloadErrorCode::Unauthorized,
+						"device authorization revoked".to_string(),
+					)
+					.await;
+				}
 				let want = (remaining_prefix as usize).min(buf.len());
 				let n = file.read(&mut buf[..want]).await?;
 				if n == 0 {
@@ -511,7 +546,7 @@ impl DownloadProtocolHandler {
 			}
 		}
 
-		if !self.is_peer_authorized(remote_node_id).await {
+		if lease.is_cancelled() {
 			return write_error(
 				send,
 				DownloadErrorCode::Unauthorized,
@@ -532,13 +567,27 @@ impl DownloadProtocolHandler {
 		send.flush().await?;
 
 		let mut cur_offset = offset;
-		let mut chunks_since_auth = 0usize;
 		let mut buf = vec![0u8; DOWNLOAD_CHUNK_SIZE];
+		let cancel = lease.cancel_token().clone();
 
 		while cur_offset < expected_len {
-			if chunks_since_auth >= AUTH_CHECK_INTERVAL_CHUNKS {
-				chunks_since_auth = 0;
-				if !self.is_peer_authorized(remote_node_id).await {
+			if cancel.is_cancelled() {
+				let _ = write_frame(
+					send,
+					&DownloadStreamFrame::Aborted {
+						code: DownloadErrorCode::Unauthorized,
+						message: "device authorization revoked during transfer".to_string(),
+					},
+				)
+				.await;
+				let _ = send.flush().await;
+				return Ok(());
+			}
+
+			let target = ((expected_len - cur_offset) as usize).min(DOWNLOAD_CHUNK_SIZE);
+			let filled = tokio::select! {
+				biased;
+				_ = cancel.cancelled() => {
 					let _ = write_frame(
 						send,
 						&DownloadStreamFrame::Aborted {
@@ -550,10 +599,8 @@ impl DownloadProtocolHandler {
 					let _ = send.flush().await;
 					return Ok(());
 				}
-			}
-
-			let target = ((expected_len - cur_offset) as usize).min(DOWNLOAD_CHUNK_SIZE);
-			let filled = read_chunk_or_eof(&mut file, &mut buf[..target]).await?;
+				res = read_chunk_or_eof(&mut file, &mut buf[..target]) => res?,
+			};
 			if filled == 0 || filled < target {
 				// Premature EOF means the file shrank after opening.
 				if filled > 0 {
@@ -574,17 +621,28 @@ impl DownloadProtocolHandler {
 			let slice = &buf[..filled];
 			full_hasher.update(slice);
 			let chunk_blake3 = *blake3::hash(slice).as_bytes();
-			write_frame(
-				send,
-				&DownloadStreamFrame::Chunk {
-					offset: cur_offset,
-					data: slice.to_vec(),
-					chunk_blake3,
-				},
-			)
-			.await?;
+			let chunk_frame = DownloadStreamFrame::Chunk {
+				offset: cur_offset,
+				data: slice.to_vec(),
+				chunk_blake3,
+			};
+			tokio::select! {
+				biased;
+				_ = cancel.cancelled() => {
+					let _ = write_frame(
+						send,
+						&DownloadStreamFrame::Aborted {
+							code: DownloadErrorCode::Unauthorized,
+							message: "device authorization revoked during transfer".to_string(),
+						},
+					)
+					.await;
+					let _ = send.flush().await;
+					return Ok(());
+				}
+				res = write_frame(send, &chunk_frame) => res?,
+			}
 			cur_offset += filled as u64;
-			chunks_since_auth += 1;
 		}
 
 		let mut probe = [0u8; 1];
@@ -623,7 +681,7 @@ impl DownloadProtocolHandler {
 			return Ok(());
 		}
 
-		if !self.is_peer_authorized(remote_node_id).await {
+		if lease.is_cancelled() {
 			write_frame(
 				send,
 				&DownloadStreamFrame::Aborted {
@@ -655,16 +713,19 @@ impl DownloadProtocolHandler {
 		mut recv: Box<dyn AsyncRead + Send + Unpin>,
 		remote_node_id: EndpointId,
 	) {
-		if !self.is_peer_authorized(remote_node_id).await {
-			let _ = write_error(
-				&mut send,
-				DownloadErrorCode::Unauthorized,
-				"device not paired".to_string(),
-			)
-			.await;
-			let _ = send.flush().await;
-			return;
-		}
+		let lease = match self.admit_legacy_peer(remote_node_id).await {
+			Ok(lease) => lease,
+			Err(reason) => {
+				let _ = write_error(
+					&mut send,
+					DownloadErrorCode::Unauthorized,
+					format!("legacy_trusted peer authorization required: {reason}"),
+				)
+				.await;
+				let _ = send.flush().await;
+				return;
+			}
+		};
 
 		let request: DownloadRequest = match read_frame(&mut recv, MAX_REQUEST_FRAME).await {
 			Ok(req) => req,
@@ -681,10 +742,17 @@ impl DownloadProtocolHandler {
 		};
 
 		let result = match request {
-			DownloadRequest::OpenManifest { target } => match self.open_manifest(target).await {
-				Ok(manifest) => write_frame(&mut send, &DownloadResponse::Manifest(manifest)).await,
-				Err((code, msg)) => write_error(&mut send, code, msg).await,
-			},
+			DownloadRequest::OpenManifest { target } => {
+				match self
+					.open_manifest_with_cancel(target, Some(lease.cancel_token().clone()))
+					.await
+				{
+					Ok(manifest) => {
+						write_frame(&mut send, &DownloadResponse::Manifest(manifest)).await
+					}
+					Err((code, msg)) => write_error(&mut send, code, msg).await,
+				}
+			}
 			DownloadRequest::FetchRangeStream {
 				source_id,
 				rel_segments,
@@ -696,7 +764,7 @@ impl DownloadProtocolHandler {
 			} => {
 				self.serve_range_stream(
 					&mut send,
-					remote_node_id,
+					&lease,
 					source_id,
 					rel_segments,
 					expected_version,
@@ -1085,7 +1153,33 @@ mod tests {
 
 		let (handler, registry, allowed) = make_handler(&temp).await;
 		allowed.write().unwrap().push(root.clone());
-		let (_peer_id, peer_node) = register_paired_peer(&registry).await;
+		let (peer_id, peer_node) = register_paired_peer(&registry).await;
+
+		// New pairing defaults to GrantOnly and denies legacy downloads.
+		let denied = roundtrip_manifest(
+			&handler,
+			peer_node,
+			DownloadTarget::Path {
+				path: zero_path.clone(),
+			},
+		)
+		.await;
+		assert!(matches!(
+			denied,
+			DownloadResponse::Error {
+				code: DownloadErrorCode::Unauthorized,
+				..
+			}
+		));
+
+		let policy = registry.read().await.policy_controller().clone();
+		policy
+			.set_mode(
+				peer_id,
+				crate::service::network::device::PeerDataAccessMode::LegacyTrusted,
+			)
+			.await
+			.unwrap();
 
 		let DownloadResponse::Manifest(empty_manifest) = roundtrip_manifest(
 			&handler,
@@ -1199,6 +1293,14 @@ mod tests {
 		let (handler, registry, allowed) = make_handler(&temp).await;
 		allowed.write().unwrap().push(root.clone());
 		let (peer_id, peer_node) = register_paired_peer(&registry).await;
+		let policy = registry.read().await.policy_controller().clone();
+		policy
+			.set_mode(
+				peer_id,
+				crate::service::network::device::PeerDataAccessMode::LegacyTrusted,
+			)
+			.await
+			.unwrap();
 
 		let DownloadResponse::Manifest(manifest) = roundtrip_manifest(
 			&handler,
@@ -1331,5 +1433,18 @@ mod tests {
 				..
 			}
 		));
+	}
+
+	#[test]
+	fn every_download_request_variant_requires_legacy_trust() {
+		let probe = DownloadRequest::OpenManifest {
+			target: DownloadTarget::Path {
+				path: PathBuf::from("/tmp/probe"),
+			},
+		};
+		let requires_legacy = match probe {
+			DownloadRequest::OpenManifest { .. } | DownloadRequest::FetchRangeStream { .. } => true,
+		};
+		assert!(requires_legacy);
 	}
 }

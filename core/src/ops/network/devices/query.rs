@@ -99,6 +99,16 @@ impl CoreQuery for ListPairedDevicesQuery {
 					allow_remote_agent_writes: persisted
 						.get(&device_id)
 						.is_some_and(|device| device.allow_remote_agent_writes),
+					data_access_mode: persisted.get(&device_id).map_or(
+						crate::service::network::device::PeerDataAccessMode::GrantOnly,
+						|device| {
+							crate::service::network::device::evaluate_persisted_status(device).mode
+						},
+					),
+					pairing_incarnation: persisted
+						.get(&device_id)
+						.map(|device| device.pairing_incarnation)
+						.filter(|id| !id.is_nil()),
 				});
 			}
 		}

@@ -30,6 +30,27 @@ pub const BYTERANGE_ALPN: &[u8] = b"spacedrive/byterange/1";
 pub const DOWNLOAD_ALPN: &[u8] = b"spacedrive/download/1";
 pub const REMOTE_OPS_ALPN: &[u8] = b"spacedrive/remoteops/1";
 
+/// Peer data-access policy category enforced for each registered ALPN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlpnPeerPolicy {
+	PairingOpen,
+	ControlAndLegacyData,
+	ControlAndPerOpPolicy,
+	LegacyTrustedOnly,
+}
+
+/// Canonical inventory of all ALPNs advertised by [`NetworkingService`].
+pub const REGISTERED_ALPN_POLICIES: &[(&[u8], AlpnPeerPolicy)] = &[
+	(PAIRING_ALPN, AlpnPeerPolicy::PairingOpen),
+	(FILE_TRANSFER_ALPN, AlpnPeerPolicy::LegacyTrustedOnly),
+	(MESSAGING_ALPN, AlpnPeerPolicy::ControlAndLegacyData),
+	(SYNC_ALPN, AlpnPeerPolicy::LegacyTrustedOnly),
+	(JOB_ACTIVITY_ALPN, AlpnPeerPolicy::LegacyTrustedOnly),
+	(BYTERANGE_ALPN, AlpnPeerPolicy::LegacyTrustedOnly),
+	(DOWNLOAD_ALPN, AlpnPeerPolicy::LegacyTrustedOnly),
+	(REMOTE_OPS_ALPN, AlpnPeerPolicy::ControlAndPerOpPolicy),
+];
+
 /// Environment variable naming a relay server to use instead of the n0 defaults.
 ///
 /// A self-hosted relay, or the local one the relay pairing suite starts, so
@@ -165,6 +186,27 @@ impl NetworkingService {
 		data_dir: impl AsRef<std::path::Path>,
 		logger: Arc<dyn NetworkLogger>,
 	) -> Result<Self> {
+		let policy_controller = Arc::new(
+			crate::service::network::device::PeerDataAccessController::new(key_manager.clone()),
+		);
+		Self::new_with_policy(
+			device_manager,
+			key_manager,
+			data_dir,
+			logger,
+			policy_controller,
+		)
+		.await
+	}
+
+	/// Create a new networking service sharing a pre-existing peer data-access controller
+	pub async fn new_with_policy(
+		device_manager: Arc<DeviceManager>,
+		key_manager: Arc<crate::crypto::key_manager::KeyManager>,
+		data_dir: impl AsRef<std::path::Path>,
+		logger: Arc<dyn NetworkLogger>,
+		policy_controller: Arc<crate::service::network::device::PeerDataAccessController>,
+	) -> Result<Self> {
 		// Generate network identity from master key
 		let device_key = device_manager
 			.master_key()
@@ -180,12 +222,16 @@ impl NetworkingService {
 		// Using broadcast allows multiple subscribers (NetworkEventBridge + PeerSync instances)
 		let (event_sender, _) = broadcast::channel(1000);
 
+		let active_connections = Arc::new(RwLock::new(std::collections::HashMap::new()));
+		policy_controller.attach_active_connections(active_connections.clone());
+
 		// Create registries
 		let protocol_registry = Arc::new(RwLock::new(ProtocolRegistry::new()));
-		let device_registry = Arc::new(RwLock::new(DeviceRegistry::new(
+		let device_registry = Arc::new(RwLock::new(DeviceRegistry::new_with_policy(
 			device_manager,
 			key_manager,
 			logger.clone(),
+			policy_controller,
 		)));
 
 		// Create sync multiplexer for multi-library sync routing
@@ -201,7 +247,7 @@ impl NetworkingService {
 			protocol_registry,
 			device_registry,
 			event_sender,
-			active_connections: Arc::new(RwLock::new(std::collections::HashMap::new())),
+			active_connections,
 			watched_nodes: Arc::new(RwLock::new(std::collections::HashSet::new())),
 			reconnecting: Arc::new(RwLock::new(std::collections::HashSet::new())),
 			background_tasks: Arc::new(RwLock::new(Vec::new())),
@@ -274,16 +320,12 @@ impl NetworkingService {
 			let relay_mode = relay_mode.clone();
 			let mut builder = Endpoint::builder()
 				.secret_key(secret_key.clone())
-				.alpns(vec![
-					PAIRING_ALPN.to_vec(),
-					FILE_TRANSFER_ALPN.to_vec(),
-					MESSAGING_ALPN.to_vec(),
-					SYNC_ALPN.to_vec(),
-					JOB_ACTIVITY_ALPN.to_vec(),
-					BYTERANGE_ALPN.to_vec(),
-					DOWNLOAD_ALPN.to_vec(),
-					REMOTE_OPS_ALPN.to_vec(),
-				])
+				.alpns(
+					REGISTERED_ALPN_POLICIES
+						.iter()
+						.map(|(alpn, _)| alpn.to_vec())
+						.collect(),
+				)
 				.relay_mode(relay_mode)
 				.discovery(PkarrPublisher::n0_dns())
 				.discovery(DnsDiscovery::n0_dns())

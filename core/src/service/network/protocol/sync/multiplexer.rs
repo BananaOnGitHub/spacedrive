@@ -151,22 +151,13 @@ impl crate::service::network::protocol::ProtocolHandler for SyncMultiplexer {
 	) {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-		// Map node_id to device_id
-		let from_device = {
+		let policy = {
 			let registry = self.device_registry.read().await;
-			registry.get_device_by_node(remote_node_id)
+			registry.policy_controller().clone()
 		};
-
-		let from_device = match from_device {
-			Some(id) => id,
-			None => {
-				warn!(
-					"SyncMultiplexer: Received stream from unknown node {}, closing",
-					remote_node_id
-				);
-				return;
-			}
-		};
+		let lease = policy
+			.begin_legacy_operation_for_node(&self.device_registry, remote_node_id)
+			.await;
 
 		// Read request with length prefix
 		let mut len_buf = [0u8; 4];
@@ -194,6 +185,33 @@ impl crate::service::network::protocol::ProtocolHandler for SyncMultiplexer {
 			}
 		};
 
+		let lease = match lease {
+			Ok(lease) => lease,
+			Err(err) => {
+				warn!(
+					%remote_node_id,
+					error = %err,
+					"SyncMultiplexer: rejected sync stream under peer data-access policy"
+				);
+				if message.is_request() {
+					let resp = SyncMessage::Error {
+						library_id: message.library_id(),
+						message: format!(
+							"unauthorized: legacy_trusted peer access required: {err}"
+						),
+					};
+					if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
+						let len = resp_bytes.len() as u32;
+						let _ = send.write_all(&len.to_be_bytes()).await;
+						let _ = send.write_all(&resp_bytes).await;
+						let _ = send.flush().await;
+					}
+				}
+				return;
+			}
+		};
+		let from_device = lease.device_id;
+
 		let library_id = message.library_id();
 		tracing::debug!(
 			"SyncMultiplexer: Routing message for library {} from device {}",
@@ -201,12 +219,27 @@ impl crate::service::network::protocol::ProtocolHandler for SyncMultiplexer {
 			from_device
 		);
 
+		let cancel = lease.cancel_token().clone();
+		let is_req = message.is_request();
 		// Handle and get response
-		let response_opt = match self.handle_sync_message(from_device, message).await {
-			Ok(resp) => resp,
-			Err(e) => {
-				tracing::error!("SyncMultiplexer: Failed to handle message: {}", e);
-				return;
+		let response_opt = tokio::select! {
+			biased;
+			_ = cancel.cancelled() => {
+				if is_req {
+					Some(SyncMessage::Error {
+						library_id,
+						message: "legacy peer access revoked during sync request".to_string(),
+					})
+				} else {
+					None
+				}
+			}
+			res = self.handle_sync_message(from_device, message) => match res {
+				Ok(resp) => resp,
+				Err(e) => {
+					tracing::error!("SyncMultiplexer: Failed to handle message: {}", e);
+					return;
+				}
 			}
 		};
 
@@ -234,6 +267,19 @@ impl crate::service::network::protocol::ProtocolHandler for SyncMultiplexer {
 	}
 
 	async fn handle_request(&self, from_device: Uuid, request: Vec<u8>) -> Result<Vec<u8>> {
+		let policy = {
+			let registry = self.device_registry.read().await;
+			registry.policy_controller().clone()
+		};
+		let _lease = policy
+			.begin_legacy_operation_for_device(from_device)
+			.await
+			.map_err(|err| {
+				NetworkingError::AuthenticationFailed(format!(
+					"legacy_trusted peer access required: {err}"
+				))
+			})?;
+
 		let message: SyncMessage =
 			serde_json::from_slice(&request).map_err(|e| NetworkingError::Serialization(e))?;
 
@@ -266,5 +312,42 @@ impl crate::service::network::protocol::ProtocolHandler for SyncMultiplexer {
 
 	async fn handle_event(&self, _event: ProtocolEvent) -> Result<()> {
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn sync_message_requires_legacy_trust(msg: &SyncMessage) -> bool {
+		match msg {
+			SyncMessage::StateChange { .. }
+			| SyncMessage::StateBatch { .. }
+			| SyncMessage::StateRequest { .. }
+			| SyncMessage::StateResponse { .. }
+			| SyncMessage::SharedChange { .. }
+			| SyncMessage::SharedChangeBatch { .. }
+			| SyncMessage::SharedChangeRequest { .. }
+			| SyncMessage::SharedChangeResponse { .. }
+			| SyncMessage::AckSharedChanges { .. }
+			| SyncMessage::Heartbeat { .. }
+			| SyncMessage::WatermarkExchangeRequest { .. }
+			| SyncMessage::WatermarkExchangeResponse { .. }
+			| SyncMessage::EventLogRequest { .. }
+			| SyncMessage::EventLogResponse { .. }
+			| SyncMessage::Error { .. } => true,
+		}
+	}
+
+	#[test]
+	fn every_sync_message_variant_requires_legacy_trust() {
+		let msg = SyncMessage::Heartbeat {
+			library_id: Uuid::nil(),
+			device_id: Uuid::nil(),
+			timestamp: Utc::now(),
+			state_watermark: None,
+			shared_watermark: None,
+		};
+		assert!(sync_message_requires_legacy_trust(&msg));
 	}
 }

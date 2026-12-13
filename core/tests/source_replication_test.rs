@@ -103,18 +103,27 @@ async fn alice_replication_scenario() {
 	println!("Alice: pairing code written");
 
 	let started = std::time::Instant::now();
-	loop {
+	let alice_trusted = loop {
 		tokio::time::sleep(Duration::from_secs(1)).await;
 		let connected = core.services.device.get_connected_devices().await.unwrap();
-		if !connected.is_empty() {
-			println!("Alice: Bob connected");
-			break;
+		if let Some(bob_id) = connected.first().copied() {
+			println!("Alice: Bob connected ({bob_id})");
+			core.context
+				.peer_data_access()
+				.set_mode(
+					bob_id,
+					sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+				)
+				.await
+				.unwrap();
+			break bob_id;
 		}
 		assert!(
 			started.elapsed() < Duration::from_secs(60),
 			"Alice: Bob never connected"
 		);
-	}
+	};
+	let _ = alice_trusted;
 
 	// Bob says he has converged and watched ten unchanged passes.
 	wait_for_marker("bob_converged.txt", Duration::from_secs(120)).await;
@@ -199,9 +208,17 @@ async fn bob_replication_scenario() {
 	let alice = loop {
 		tokio::time::sleep(Duration::from_secs(1)).await;
 		let connected = core.services.device.get_connected_devices().await.unwrap();
-		if let Some(device) = connected.first() {
+		if let Some(device) = connected.first().copied() {
 			println!("Bob: connected to Alice {device}");
-			break *device;
+			core.context
+				.peer_data_access()
+				.set_mode(
+					device,
+					sd_core::service::network::device::PeerDataAccessMode::LegacyTrusted,
+				)
+				.await
+				.unwrap();
+			break device;
 		}
 		assert!(
 			started.elapsed() < Duration::from_secs(60),

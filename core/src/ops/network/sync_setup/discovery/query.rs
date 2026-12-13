@@ -84,6 +84,19 @@ impl CoreQuery for DiscoverRemoteLibrariesQuery {
 			});
 		}
 
+		if !context
+			.peer_data_access
+			.evaluate_for_device(self.device_id)
+			.await
+			.is_ok_and(|ev| {
+				ev.mode == crate::service::network::device::PeerDataAccessMode::LegacyTrusted
+			}) {
+			return Err(QueryError::PermissionDenied {
+				query: "network.sync_setup.discover".to_string(),
+				reason: "peer is restricted to grant_only data access".to_string(),
+			});
+		}
+
 		// Send library discovery request to remote device
 		use crate::service::network::protocol::library_messages::LibraryMessage;
 

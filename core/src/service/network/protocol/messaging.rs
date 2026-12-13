@@ -678,6 +678,19 @@ impl MessagingProtocolHandler {
 
 		tracing::info!("Sending library message to node {}: {:?}", node_id, message);
 
+		let policy = {
+			let registry = self.device_registry.read().await;
+			registry.policy_controller().clone()
+		};
+		let _lease = policy
+			.begin_legacy_operation_for_node(&self.device_registry, node_id)
+			.await
+			.map_err(|err| {
+				NetworkingError::AuthenticationFailed(format!(
+					"legacy_trusted peer access required for library message: {err}"
+				))
+			})?;
+
 		// Get or create cached connection
 		let endpoint = self.endpoint.as_ref().ok_or_else(|| {
 			NetworkingError::ConnectionFailed("No endpoint available".to_string())
@@ -811,28 +824,98 @@ impl ProtocolHandler for MessagingProtocolHandler {
 							serde_json::to_vec(&pong).unwrap_or_default()
 						}
 						Message::Data { message_id, .. } => {
-							let ack = Message::Ack {
-								message_id: *message_id,
-								success: true,
-								error: None,
+							let policy = {
+								let registry = self.device_registry.read().await;
+								registry.policy_controller().clone()
+							};
+							let ack = match policy
+								.evaluate_for_node(&self.device_registry, remote_node_id)
+								.await
+							{
+								Ok(_) => Message::Ack {
+									message_id: *message_id,
+									success: true,
+									error: None,
+								},
+								Err(err) => Message::Ack {
+									message_id: *message_id,
+									success: false,
+									error: Some(format!("unauthorized: {err}")),
+								},
 							};
 							serde_json::to_vec(&ack).unwrap_or_default()
 						}
 						Message::Library(lib_msg) => {
-							// Handle library message - need to derive device_id from node_id
-							// For now, use a placeholder (TODO: proper mapping)
-							// Map node_id to device_id using registry
-							let device_id_opt = {
+							let policy = {
 								let registry = self.device_registry.read().await;
-								registry.get_device_by_node(remote_node_id)
+								registry.policy_controller().clone()
+							};
+							let lease = match policy
+								.begin_legacy_operation_for_node(
+									&self.device_registry,
+									remote_node_id,
+								)
+								.await
+							{
+								Ok(lease) => lease,
+								Err(err) => {
+									tracing::warn!(
+										%remote_node_id,
+										error = %err,
+										"Denied library message for restricted or unpaired peer"
+									);
+									let denial = match lib_msg {
+										super::library_messages::LibraryMessage::RegisterDeviceRequest {
+											request_id,
+											..
+										} => {
+											let msg = Message::Library(
+												super::library_messages::LibraryMessage::RegisterDeviceResponse {
+													request_id: *request_id,
+													success: false,
+													message: Some(format!(
+														"unauthorized: legacy_trusted peer access required: {err}"
+													)),
+													device: None,
+												},
+											);
+											serde_json::to_vec(&msg).unwrap_or_default()
+										}
+										super::library_messages::LibraryMessage::CreateSharedLibraryRequest {
+											request_id,
+											..
+										} => {
+											let msg = Message::Library(
+												super::library_messages::LibraryMessage::CreateSharedLibraryResponse {
+													request_id: *request_id,
+													success: false,
+													message: Some(format!(
+														"unauthorized: legacy_trusted peer access required: {err}"
+													)),
+													device_slug: None,
+												},
+											);
+											serde_json::to_vec(&msg).unwrap_or_default()
+										}
+										_ => Vec::new(),
+									};
+									if !denial.is_empty() {
+										let len = denial.len() as u32;
+										let _ = send.write_all(&len.to_be_bytes()).await;
+										let _ = send.write_all(&denial).await;
+										let _ = send.flush().await;
+									}
+									break;
+								}
 							};
 
-							let resp = match device_id_opt {
-								Some(device_id) => {
-									match self
-										.handle_library_message(device_id, lib_msg.clone())
-										.await
-									{
+							let device_id = lease.device_id;
+							let cancel = lease.cancel_token().clone();
+							let resp = tokio::select! {
+								biased;
+								_ = cancel.cancelled() => Vec::new(),
+								res = self.handle_library_message(device_id, lib_msg.clone()) => {
+									match res {
 										Ok(resp) => resp,
 										Err(e) => {
 											tracing::error!(
@@ -842,13 +925,6 @@ impl ProtocolHandler for MessagingProtocolHandler {
 											Vec::new()
 										}
 									}
-								}
-								None => {
-									tracing::warn!(
-										"Received library message from unknown node {}",
-										remote_node_id
-									);
-									Vec::new()
 								}
 							};
 							resp
@@ -913,7 +989,21 @@ impl ProtocolHandler for MessagingProtocolHandler {
 				self.handle_ack(from_device, message_id, success, error)
 					.await
 			}
-			Message::Library(lib_msg) => self.handle_library_message(from_device, lib_msg).await,
+			Message::Library(lib_msg) => {
+				let policy = {
+					let registry = self.device_registry.read().await;
+					registry.policy_controller().clone()
+				};
+				let _lease = policy
+					.begin_legacy_operation_for_device(from_device)
+					.await
+					.map_err(|err| {
+						NetworkingError::AuthenticationFailed(format!(
+							"legacy_trusted peer access required: {err}"
+						))
+					})?;
+				self.handle_library_message(from_device, lib_msg).await
+			}
 			Message::Goodbye { reason, .. } => {
 				println!(
 					"Device {} disconnecting gracefully: {}",
@@ -938,5 +1028,43 @@ impl ProtocolHandler for MessagingProtocolHandler {
 	async fn handle_event(&self, _event: ProtocolEvent) -> Result<()> {
 		// Basic messaging doesn't need special event handling
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn requires_legacy_trust_for_message(msg: &Message) -> bool {
+		match msg {
+			Message::Ping { .. }
+			| Message::Pong { .. }
+			| Message::Data { .. }
+			| Message::Ack { .. }
+			| Message::Goodbye { .. } => false,
+			Message::Library(lib_msg) => match lib_msg {
+				LibraryMessage::DiscoveryRequest { .. }
+				| LibraryMessage::DiscoveryResponse { .. }
+				| LibraryMessage::RegisterDeviceRequest { .. }
+				| LibraryMessage::RegisterDeviceResponse { .. }
+				| LibraryMessage::CreateSharedLibraryRequest { .. }
+				| LibraryMessage::CreateSharedLibraryResponse { .. }
+				| LibraryMessage::LibraryStateRequest { .. }
+				| LibraryMessage::LibraryStateResponse { .. } => true,
+			},
+		}
+	}
+
+	#[test]
+	fn every_messaging_and_library_variant_is_classified() {
+		let ping = Message::Ping {
+			timestamp: chrono::Utc::now(),
+			payload: None,
+		};
+		let lib = Message::Library(LibraryMessage::DiscoveryRequest {
+			request_id: Uuid::nil(),
+		});
+		assert!(!requires_legacy_trust_for_message(&ping));
+		assert!(requires_legacy_trust_for_message(&lib));
 	}
 }

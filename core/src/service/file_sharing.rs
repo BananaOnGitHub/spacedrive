@@ -148,6 +148,21 @@ impl FileSharingService {
 		device_id: Uuid,
 		destination_path: Option<PathBuf>,
 	) -> Result<TransferId, SharingError> {
+		let trusted = self
+			.context
+			.peer_data_access
+			.evaluate_for_device(device_id)
+			.await
+			.is_ok_and(|ev| {
+				ev.mode == crate::service::network::device::PeerDataAccessMode::LegacyTrusted
+			});
+		if !trusted {
+			return Err(SharingError::JobError(format!(
+				"peer {} is restricted to grant_only data access",
+				device_id
+			)));
+		}
+
 		// Get networking service from context
 		let _networking = self
 			.context
