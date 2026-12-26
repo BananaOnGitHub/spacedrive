@@ -3,7 +3,7 @@
 # PR gets its answer without waiting on the full workspace jobs in ci.yml. It
 # replaces the old native-macos job. Its paths are every workspace crate the
 # native crates link (apps/native/scripts/one-gpui.sh's cargo tree lists them)
-# and the root manifest and lockfile. archive/ is reference code that nothing
+# and the root manifest. archive/ is reference code that nothing
 # builds, so it is not a path here.
 #
 # Two caches work together. rust-cache restores third-party output, including
@@ -69,9 +69,11 @@ env:
   SAVE_CACHE: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
 
 jobs:
-  # Path filters do not apply to merge_group, so a queued merge decides here
-  # whether the client lane has anything to check. Pull requests and pushes are
-  # already filtered by the paths above.
+  # Path filters do not apply to merge_group, and the workflow-level paths
+  # above include Cargo.lock only so the dep-skew job can see a root-only
+  # lockfile change. So every event decides here which jobs have work:
+  # `client` gates the build jobs and ignores the root Cargo.lock, `depskew`
+  # gates the cheap Linux dep-skew job and covers it.
   changes:
     name: Client changes
     runs-on: ubuntu-24.04
@@ -79,33 +81,40 @@ jobs:
     permissions:
       contents: read
     outputs:
-      client: ${{ github.event_name != 'merge_group' || steps.filter.outputs.client == 'true' }}
+      client: ${{ steps.filter.outputs.client }}
+      depskew: ${{ steps.filter.outputs.depskew }}
     steps:
 
       - uses: actions/checkout@v4
-        if: github.event_name == 'merge_group'
         with:
           fetch-depth: 0
 
       - name: Filter changed files
         id: filter
-        if: github.event_name == 'merge_group'
         uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         with:
-          base: ${{ github.event.merge_group.base_sha }}
-          ref: ${{ github.event.merge_group.head_sha }}
+          base: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
+          ref: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha || github.sha }}
           filters: |
             client:
               - 'apps/native/**'
               - 'crates/sd-client/**'
               - 'crates/sd-core-types/**'
               - 'Cargo.toml'
-              - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - '.rustfmt.toml'
               - '.clippy.toml'
               - '.cargo/**'
               - '.github/actions/setup-rust/**'
+              - '.github/workflows/client-ci.yml'
+            depskew:
+              - 'Cargo.lock'
+              - 'Cargo.toml'
+              - 'apps/native/Cargo.lock'
+              - 'apps/native/Cargo.toml'
+              - 'crates/sd-client/**'
+              - 'crates/sd-core-types/**'
+              - 'apps/native/scripts/dep-skew.sh'
               - '.github/workflows/client-ci.yml'
 
   fmt:
@@ -125,7 +134,30 @@ jobs:
           restore-cache: "false"
 
       - name: Check formatting
-        run: cargo fmt -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform -p sd-native-preview -p sd-client -p sd-core-types -- --check
+        run: |
+          cd apps/native && cargo fmt --all -- --check
+
+  # sd-client and sd-core-types build in the root workspace and in apps/native,
+  # each from its own Cargo.lock. This compares what the two resolve, from
+  # cargo metadata alone, so nothing compiles. Wire-encoding crates must match.
+  dep-skew:
+    needs: changes
+    if: needs.changes.outputs.depskew == 'true' || needs.changes.outputs.client == 'true'
+    name: Shared crate dependency skew
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Compare the two workspaces
+        run: apps/native/scripts/dep-skew.sh
 
   # Clippy and the tests share one job on purpose: hosted macOS runners are
   # scarce and each PR already queues several macOS jobs, so two jobs here
@@ -150,7 +182,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash. cache-cleanup.yml drops superseded generations.
-          shared-key: client-ci-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          workspaces: apps/native -> target
+          shared-key: client-ci-${{ github.job }}-${{ hashFiles('apps/native/Cargo.lock', 'apps/native/rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           save-if: ${{ env.SAVE_CACHE == 'true' }}
 
@@ -170,9 +203,11 @@ jobs:
           restore-keys: client-ci-${{ runner.os }}-${{ github.job }}-
 
       - name: Run Clippy
+        working-directory: apps/native
         run: cargo clippy -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform --all-targets --locked -- -D warnings
 
       - name: Run tests
+        working-directory: apps/native
         run: cargo test -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform --locked
 
       # Previews (apps/native/PREVIEWS.md): the registered scenes rendered by
@@ -222,12 +257,14 @@ jobs:
       # Includes the determinism test, which renders a scene twice in fresh
       # processes and compares the pixels.
       - name: Test the preview harness
+        working-directory: apps/native
         env:
           SD_PREVIEW_LIBRARY: ${{ runner.temp }}/demo/demo-library
           SD_PREVIEW_DAEMON: ${{ runner.temp }}/sd/sd-daemon-macos-aarch64
         run: cargo test -p sd-native-preview --locked
 
       - name: Render previews
+        working-directory: apps/native
         run: |
           cargo run -p sd-native-preview --locked -- render \
             --library "$RUNNER_TEMP/demo/demo-library" \
@@ -284,7 +321,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash. cache-cleanup.yml drops superseded generations.
-          shared-key: client-ci-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          workspaces: apps/native -> target
+          shared-key: client-ci-${{ github.job }}-${{ hashFiles('apps/native/Cargo.lock', 'apps/native/rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           # Restore only: the Linux compile check took 1m15s warm, and its 1 GB cache competed with the macOS lanes for the 10 GB budget.
           save-if: "false"
@@ -307,11 +345,13 @@ jobs:
       # Two gpui copies in one graph build fine and then draw no text, so the
       # graph is checked on every target before anything compiles.
       - name: Check for one gpui
-        run: apps/native/scripts/one-gpui.sh
+        working-directory: apps/native
+        run: scripts/one-gpui.sh
 
       # The preview crate carries Linux-only code (the X11 capture), so this
       # is where it is linted.
       - name: Check the native crates
+        working-directory: apps/native
         run: cargo clippy -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform -p sd-native-preview --all-targets --locked -- -D warnings
 
   # Kept apart from the job above so a failed file lookup here can only skip
@@ -377,7 +417,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           # Same key as the macOS job above, which is the one main saves.
-          shared-key: client-ci-macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          workspaces: apps/native -> target
+          shared-key: client-ci-macos-${{ hashFiles('apps/native/Cargo.lock', 'apps/native/rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           save-if: "false"
 
@@ -426,8 +467,8 @@ jobs:
 
       - name: Render the PR head
         run: |
-          "$RUNNER_TEMP/previews/render.sh" "$RUNNER_TEMP/out/after"
-          cp target/debug/sd-native-preview "$RUNNER_TEMP/sd-native-preview"
+          bin=$("$RUNNER_TEMP/previews/render.sh" "$RUNNER_TEMP/out/after")
+          cp "$bin" "$RUNNER_TEMP/sd-native-preview"
 
       # A merge base without the preview crate cannot render. The comment
       # then lists every scene as new instead of failing the PR.

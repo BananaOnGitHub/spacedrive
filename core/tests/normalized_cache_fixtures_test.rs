@@ -11,6 +11,9 @@
 //! ```bash
 //! SD_REGENERATE_FIXTURES=1 cargo test normalized_cache_fixtures_test --nocapture
 //! ```
+//!
+//! `SD_FIXTURES_OUT=<dir>` also writes `backend_events.json` into `<dir>`. The
+//! types workflow uses it to ship the fixtures in the published package.
 
 use sd_core::{
 	infra::{action::LibraryAction, event::Event, job::types::JobId},
@@ -109,7 +112,14 @@ async fn capture_event_fixtures_for_typescript(
 		.try_init();
 
 	let temp_dir = TempDir::new()?;
-	let core = Core::new(temp_dir.path().to_path_buf()).await?;
+	// A fixed device name keeps the runner's hostname out of the fixtures that
+	// ship in the published types package.
+	let core = Core::new_with_config(
+		temp_dir.path().to_path_buf(),
+		None,
+		Some("fixture-device".to_string()),
+	)
+	.await?;
 
 	// Create test directory structure
 	let test_dir = temp_dir.path().join("test_source");
@@ -162,7 +172,7 @@ async fn capture_event_fixtures_for_typescript(
 
 	let source_path = sd_core::domain::SdPath::Physical {
 		device_slug: device_slug.clone(),
-		path: test_dir.clone().into(),
+		path: test_dir.clone(),
 	};
 
 	// The production action, so the events are the ones the frontend receives
@@ -253,6 +263,8 @@ async fn capture_event_fixtures_for_typescript(
 		include_hidden: Some(false),
 		sort_by: DirectorySortBy::Name,
 		overlay: None,
+		offset: None,
+		after: None,
 	};
 
 	let query = DirectoryListingQuery::from_input(query_input)?;
@@ -375,6 +387,16 @@ async fn capture_event_fixtures_for_typescript(
 		fixtures_path = %temp_fixtures_path.display(),
 		"Fixtures written to temp directory"
 	);
+
+	// CI publishes the fixtures with the types package; the directory is chosen
+	// by the caller so nothing lands in the tree.
+	if let Some(out_dir) = std::env::var_os("SD_FIXTURES_OUT") {
+		let out_dir = PathBuf::from(out_dir);
+		tokio::fs::create_dir_all(&out_dir).await?;
+		let out_path = out_dir.join("backend_events.json");
+		tokio::fs::copy(&temp_fixtures_path, &out_path).await?;
+		tracing::info!(path = %out_path.display(), "Fixtures written to SD_FIXTURES_OUT");
+	}
 
 	// Only copy to source if explicitly requested (similar to snapshot system)
 	if std::env::var("SD_REGENERATE_FIXTURES").is_ok() {

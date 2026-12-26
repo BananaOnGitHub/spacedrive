@@ -1,0 +1,41 @@
+[package]
+name        = "sd-native-inspector"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "The native client's inspector panel."
+
+# A feature crate: it may depend on model, ui, theme and services, never on
+# another feature crate. crates/model/tests/dependency_direction.rs checks it.
+[features]
+# Scene registration for sd-native-preview. Dev only: the UI kit refuses a
+# release build that enables it.
+preview = ["sd-native-ui/preview"]
+
+[dependencies]
+gpui               = { workspace = true }
+sd-native-model    = { path = "../model" }
+sd-native-services = { path = "../services" }
+sd-native-theme    = { path = "../theme" }
+sd-native-ui       = { path = "../ui" }
+# `files.by_id` runs on a runtime of its own (see fetch.rs); `sync` is the
+# oneshot its answer comes back on.
+tokio              = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+gpui               = { workspace = true, features = ["test-support"] }
+sd-native-services = { path = "../services", features = ["test-support"] }
+uuid               = { workspace = true }
+
+# The workspace table plus `string_slice`, which panics on a multibyte
+# boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro     = "deny"
+print_stderr  = "deny"
+print_stdout  = "deny"
+string_slice  = "deny"
+todo          = "deny"
+unimplemented = "deny"

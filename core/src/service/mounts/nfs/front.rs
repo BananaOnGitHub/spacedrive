@@ -29,7 +29,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
-use super::server::{Export, NfsAdapter};
+use super::server::{Export, TracedNfs};
 
 const NFS_PROGRAM: u32 = 100003;
 const NFS_VERSION: u32 = 3;
@@ -37,6 +37,7 @@ const WRITE: u32 = 7;
 const CREATE: u32 = 8;
 /// `createmode3` GUARDED: fail with EXIST when the name is taken.
 const GUARDED: u32 = 1;
+const ACCESS: u32 = 4;
 const READDIR: u32 = 16;
 const COMMIT: u32 = 21;
 /// `stable_how` UNSTABLE: the client must COMMIT before it counts on the bytes.
@@ -68,7 +69,7 @@ const NFS3ERR_TOOSMALL: u32 = 10005;
 pub(super) async fn run(
 	listener: TcpListener,
 	backend: SocketAddr,
-	adapter: NfsAdapter,
+	adapter: TracedNfs,
 	export: Arc<Export>,
 	mut stop: watch::Receiver<bool>,
 ) {
@@ -95,7 +96,7 @@ pub(super) async fn run(
 async fn connection(
 	client: TcpStream,
 	backend: SocketAddr,
-	adapter: NfsAdapter,
+	adapter: TracedNfs,
 	export: Arc<Export>,
 	mut stop: watch::Receiver<bool>,
 ) -> io::Result<()> {
@@ -137,6 +138,14 @@ async fn connection(
 				continue;
 			}
 			if let Some(call) = DataCall::parse(call.clone(), &adapter) {
+				let adapter = adapter.clone();
+				let replies = replies.clone();
+				tokio::spawn(async move {
+					let _ = replies.send(call.answer(&adapter).await).await;
+				});
+				continue;
+			}
+			if let Some(call) = AccessCall::parse(call.clone(), &adapter) {
 				let adapter = adapter.clone();
 				let replies = replies.clone();
 				tokio::spawn(async move {
@@ -268,7 +277,7 @@ fn reply_header(xid: u32, accept_stat: u32) -> Vec<u8> {
 }
 
 /// The reply to a MOUNT program call.
-fn mount(mut call: Call<'_>, adapter: &NfsAdapter, export: &Export) -> Vec<u8> {
+fn mount(mut call: Call<'_>, adapter: &TracedNfs, export: &Export) -> Vec<u8> {
 	if call.version != MOUNT_VERSION {
 		let mut out = reply_header(call.xid, PROG_MISMATCH);
 		out.extend_from_slice(&MOUNT_VERSION.to_be_bytes());
@@ -289,7 +298,7 @@ fn mount(mut call: Call<'_>, adapter: &NfsAdapter, export: &Export) -> Vec<u8> {
 			};
 			let mut out = reply_header(call.xid, 0);
 			if !export.claim(path) {
-				debug!("NFS MOUNT refused");
+				debug!(op = "mount", result = "error", "NFS MOUNT refused");
 				out.extend_from_slice(&MNT3ERR_ACCES.to_be_bytes());
 				return out;
 			}
@@ -303,6 +312,57 @@ fn mount(mut call: Call<'_>, adapter: &NfsAdapter, export: &Export) -> Vec<u8> {
 			out
 		}
 		_ => reply_header(call.xid, PROC_UNAVAIL),
+	}
+}
+
+/// An ACCESS call to a read-only mount. nfsserve grants such a mount only
+/// READ and LOOKUP, so a client asking for EXECUTE (search) on a directory
+/// is refused it. Answered here with what [`TracedNfs::access`] grants,
+/// which adds EXECUTE on directories and never a write bit; a writable
+/// mount's ACCESS is nfsserve's. This does not address the macOS Network
+/// Volumes denial, which is separate.
+struct AccessCall {
+	xid: u32,
+	fh: Vec<u8>,
+	asked: u32,
+}
+
+impl AccessCall {
+	/// `None` for anything but a well-formed NFSv3 ACCESS to a read-only
+	/// mount.
+	fn parse(call: Call<'_>, adapter: &TracedNfs) -> Option<Self> {
+		if (call.program, call.version, call.procedure) != (NFS_PROGRAM, NFS_VERSION, ACCESS)
+			|| adapter.writable()
+		{
+			return None;
+		}
+		let xid = call.xid;
+		let mut reader = call.args;
+		let fh = reader.opaque()?.to_vec();
+		let asked = reader.u32()?;
+		Some(Self { xid, fh, asked })
+	}
+
+	/// The whole reply record: the status, the object's attributes when
+	/// there are any, and the granted bits on success.
+	async fn answer(self, adapter: &TracedNfs) -> Vec<u8> {
+		let mut out = reply_header(self.xid, 0);
+		let result = async {
+			let id = adapter.fh_to_id(&nfs_fh3 { data: self.fh })?;
+			adapter.access(id, self.asked).await
+		};
+		match result.await {
+			Ok((attr, granted)) => {
+				out.extend_from_slice(&0u32.to_be_bytes());
+				let _ = post_op_attr::attributes(attr).serialize(&mut out);
+				out.extend_from_slice(&granted.to_be_bytes());
+			}
+			Err(status) => {
+				out.extend_from_slice(&(status as u32).to_be_bytes());
+				let _ = post_op_attr::Void.serialize(&mut out);
+			}
+		}
+		out
 	}
 }
 
@@ -338,9 +398,21 @@ impl ReaddirCall {
 	/// The whole reply record: as many entries after `cookie` as fit in
 	/// `count` bytes, each with its file id as its cookie, as nfsserve's
 	/// READDIRPLUS uses.
-	async fn answer(self, adapter: &NfsAdapter) -> Vec<u8> {
+	async fn answer(self, adapter: &TracedNfs) -> Vec<u8> {
 		let mut out = reply_header(self.xid, 0);
 		let page = self.page(adapter).await;
+		if let Ok(dir) = adapter.fh_to_id(&nfs_fh3 {
+			data: self.dir.clone(),
+		}) {
+			let outcome = page.result.as_ref().map(|_| ());
+			adapter.log(
+				"readdir",
+				dir,
+				None,
+				format_args!("cookie={} count={}", self.cookie, self.count),
+				&outcome,
+			);
+		}
 		let dir_attr = match page.dir_attr {
 			Some(attr) => post_op_attr::attributes(attr),
 			None => post_op_attr::Void,
@@ -362,7 +434,7 @@ impl ReaddirCall {
 		out
 	}
 
-	async fn page(&self, adapter: &NfsAdapter) -> Page {
+	async fn page(&self, adapter: &TracedNfs) -> Page {
 		let dir = match adapter.fh_to_id(&nfs_fh3 {
 			data: self.dir.clone(),
 		}) {
@@ -445,7 +517,7 @@ enum DataCall {
 }
 
 impl DataCall {
-	fn parse(call: Call<'_>, adapter: &NfsAdapter) -> Option<Self> {
+	fn parse(call: Call<'_>, adapter: &TracedNfs) -> Option<Self> {
 		if (call.program, call.version) != (NFS_PROGRAM, NFS_VERSION) || !adapter.writable() {
 			return None;
 		}
@@ -483,12 +555,15 @@ impl DataCall {
 	}
 
 	/// The whole reply record. A failure carries empty `wcc_data`.
-	async fn answer(self, adapter: &NfsAdapter) -> Vec<u8> {
+	async fn answer(self, adapter: &TracedNfs) -> Vec<u8> {
 		let (xid, result) = match self {
 			Self::GuardedCreate { xid, dir, name } => {
 				let made = async {
 					let dir = adapter.fh_to_id(&nfs_fh3 { data: dir })?;
-					adapter.create_new(dir, &name.into()).await
+					let name: nfsserve::nfs::filename3 = name.into();
+					let made = adapter.create_new(dir, &name).await;
+					adapter.log("create", dir, Some(&name), format_args!("guarded"), &made);
+					made
 				};
 				let mut out = reply_header(xid, 0);
 				match made.await {
@@ -518,7 +593,15 @@ impl DataCall {
 					if stable == UNSTABLE {
 						return Ok((attr, UNSTABLE));
 					}
-					adapter.commit(id).await?;
+					let committed = adapter.commit(id).await;
+					adapter.log(
+						"commit",
+						id,
+						None,
+						format_args!("after stable write"),
+						&committed,
+					);
+					committed?;
 					Ok((attr, FILE_SYNC))
 				};
 				(
@@ -531,7 +614,9 @@ impl DataCall {
 			Self::Commit { xid, fh } => {
 				let committed = async {
 					let id = adapter.fh_to_id(&nfs_fh3 { data: fh })?;
-					adapter.commit(id).await
+					let committed = adapter.commit(id).await;
+					adapter.log("commit", id, None, format_args!(""), &committed);
+					committed
 				};
 				(xid, committed.await.map(|()| None))
 			}

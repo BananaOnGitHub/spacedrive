@@ -4,7 +4,7 @@
 //! progress tracking and transfer speed calculation. Supports resume on interruption.
 
 use super::{
-	action::FileConflictResolution, database::CopyDatabaseQuery, input::CopyMethod,
+	action::FileConflictResolution, database::CopyDatabaseQuery, input::CopyMethod, paths,
 	routing::CopyStrategyRouter,
 };
 use crate::{
@@ -167,6 +167,13 @@ pub struct FileCopyJob {
 	/// Queryable metadata about this copy operation (collected during preparation)
 	#[serde(default)]
 	pub job_metadata: super::metadata::CopyJobMetadata,
+
+	/// The completed sources that were left alone because something was
+	/// already at their destination, so a resumed job still reports them
+	/// as skipped rather than copied. Last, because saved state is encoded
+	/// by position and a job saved before this field must still decode.
+	#[serde(default)]
+	pub skipped_indices: Vec<usize>,
 }
 
 impl Job for FileCopyJob {
@@ -418,7 +425,13 @@ impl JobHandler for FileCopyJob {
 					1
 				};
 
-				copied_count += files_in_source; // Count actual files as copied for progress tracking
+				// Count actual files for progress tracking, as they were
+				// counted when they were done.
+				if self.skipped_indices.contains(&index) {
+					skipped_count += files_in_source;
+				} else {
+					copied_count += files_in_source;
+				}
 
 				// Mark as completed in metadata (already done during previous run)
 				self.job_metadata
@@ -432,29 +445,13 @@ impl JobHandler for FileCopyJob {
 				.and_then(|c| c.entries.get(&index))
 				.filter(|cp| cp.job_id == ctx.id.0 && cp.source_index == index);
 
-			// Determine the final destination path for this source.
-			let computed_destination = if let Some(dest_path) = self.destination.as_local_path() {
-				if dest_path.exists()
-					&& dest_path.is_file()
-					&& !is_remote_pull
-					&& self.options.conflict_resolution.is_none()
-					&& !self.options.overwrite
-				{
-					// User dropped onto a file - use its parent directory
-					if let Some(parent) = dest_path.parent() {
-						SdPath::local(parent.join(resolved_source.file_name().unwrap_or_default()))
-					} else {
-						self.destination.clone()
-					}
-				} else if dest_path.is_dir() || self.sources.paths.len() > 1 {
-					self.destination
-						.join(resolved_source.file_name().unwrap_or_default())
-				} else {
-					self.destination.clone()
-				}
+			// Determine the final destination path for this source. A remote
+			// pull names its target, so it has its own landing rule.
+			let name = resolved_source.file_name().unwrap_or_default();
+			let computed_destination = if is_remote_pull {
+				pull_landing(&self.destination, name, self.sources.paths.len()).await
 			} else {
-				self.destination
-					.join(resolved_source.file_name().unwrap_or_default())
+				landing(&self.destination, name, self.sources.paths.len()).await
 			};
 
 			// Only keep a checkpoint's AutoModifyName target path if it still stays in the
@@ -483,11 +480,19 @@ impl JobHandler for FileCopyJob {
 				final_destination.display()
 			));
 
+			// A move takes a link itself, never what it points at.
+			let moving_link = match resolved_source.as_local_path() {
+				Some(source_path) if is_move => tokio::fs::symlink_metadata(source_path)
+					.await
+					.is_ok_and(|meta| meta.is_symlink()),
+				_ => false,
+			};
+
 			// Count files in this source path for accurate progress tracking
-			let files_in_source = if let Some(local_path) = resolved_source.as_local_path() {
-				self.count_files_in_path(local_path).await.unwrap_or(1)
-			} else {
-				1
+			let files_in_source = match resolved_source.as_local_path() {
+				Some(_) if moving_link => 1,
+				Some(local_path) => self.count_files_in_path(local_path).await.unwrap_or(1),
+				None => 1,
 			};
 
 			// Mark file as currently copying in metadata
@@ -561,6 +566,7 @@ impl JobHandler for FileCopyJob {
 			.await;
 
 			// Store strategy metadata for progress updates
+			let renames = strategy_metadata.strategy_name == "LocalMove";
 			progress_aggregator.set_strategy_metadata(strategy_metadata);
 
 			info!(
@@ -589,7 +595,14 @@ impl JobHandler for FileCopyJob {
 				None => None,
 			};
 			let source_is_dir = match &source_path {
-				Some(source_path) => tokio::fs::symlink_metadata(source_path)
+				// A copy follows a link, as the cycle guard does: a link to
+				// a folder is a folder source. A move takes the link itself,
+				// so a link is never a folder and never merges its target's
+				// files into the destination.
+				Some(source_path) if is_move => tokio::fs::symlink_metadata(source_path)
+					.await
+					.is_ok_and(|meta| meta.is_dir()),
+				Some(source_path) => tokio::fs::metadata(source_path)
 					.await
 					.is_ok_and(|meta| meta.is_dir()),
 				None => false,
@@ -730,6 +743,7 @@ impl JobHandler for FileCopyJob {
 						progress_aggregator.complete_source();
 						skipped_count += files_in_source;
 						self.completed_indices.push(index);
+						self.skipped_indices.push(index);
 						self.persist_job_state_to_db(&ctx).await?;
 						continue;
 					}
@@ -780,9 +794,26 @@ impl JobHandler for FileCopyJob {
 				.as_local_path()
 				.map(|landing| crate::ops::spaces::events::hold(&[landing]));
 
-			// 2. Execute the strategy with progress callback
+			// 2. Execute the strategy with progress callback. A move that
+			// copies rather than renames would copy what a link points at
+			// and then delete the link, so a link is recreated at the
+			// destination instead: the same end state as a rename.
+			let link_move = match (
+				resolved_source.as_local_path(),
+				final_destination.as_local_path(),
+			) {
+				(Some(source_path), Some(dest_path)) if moving_link && !renames => {
+					Some((source_path.to_path_buf(), dest_path.to_path_buf()))
+				}
+				_ => None,
+			};
 			let progress_cb = progress_aggregator.create_callback();
-			let exec_result = if is_remote_pull {
+			let exec_result = if let Some((source_path, dest_path)) = link_move {
+				move_link(&source_path, &dest_path)
+					.await
+					.map(|()| 0)
+					.map_err(anyhow::Error::from)
+			} else if is_remote_pull {
 				let local_dest = final_destination.as_local_path().ok_or_else(|| {
 					JobError::execution("Remote pull target must resolve to a local path")
 				})?;
@@ -1008,6 +1039,7 @@ impl JobHandler for FileCopyJob {
 
 		Ok(FileCopyOutput {
 			copied_count,
+			skipped_count,
 			failed_count: 0,
 			total_bytes,
 			duration: self.started_at.elapsed(),
@@ -1332,6 +1364,7 @@ impl FileCopyJob {
 			destination,
 			options: Default::default(),
 			completed_indices: Vec::new(),
+			skipped_indices: Vec::new(),
 			started_at: Instant::now(),
 			job_metadata: super::metadata::CopyJobMetadata::default(),
 		}
@@ -1344,6 +1377,7 @@ impl FileCopyJob {
 			destination: SdPath::local(PathBuf::new()),
 			options: Default::default(),
 			completed_indices: Vec::new(),
+			skipped_indices: Vec::new(),
 			started_at: Instant::now(),
 			job_metadata: super::metadata::CopyJobMetadata::default(),
 		}
@@ -1370,6 +1404,7 @@ impl FileCopyJob {
 			destination,
 			options,
 			completed_indices: Vec::new(),
+			skipped_indices: Vec::new(),
 			started_at: Instant::now(),
 			job_metadata: super::metadata::CopyJobMetadata::new(true),
 		}
@@ -1487,17 +1522,12 @@ impl FileCopyJob {
 			};
 
 			// Calculate destination path
-			let dest_path = if let Some(dest_local) = self.destination.as_local_path() {
-				if dest_local.is_dir() || self.sources.paths.len() > 1 {
-					self.destination
-						.join(resolved_source.file_name().unwrap_or_default())
-				} else {
-					self.destination.clone()
-				}
-			} else {
-				self.destination
-					.join(resolved_source.file_name().unwrap_or_default())
-			};
+			let dest_path = landing(
+				&self.destination,
+				resolved_source.file_name().unwrap_or_default(),
+				self.sources.paths.len(),
+			)
+			.await;
 
 			let entry = CopyFileEntry {
 				source_path: resolved_source.clone(),
@@ -1648,10 +1678,15 @@ impl FileCopyJob {
 
 	/// Delete source file after successful cross-volume move
 	async fn delete_source_file(&self, source: &std::path::Path) -> Result<(), std::io::Error> {
-		let metadata = tokio::fs::metadata(source).await?;
+		// A link is removed, never what it points at.
+		let metadata = tokio::fs::symlink_metadata(source).await?;
 
-		if metadata.is_file() {
-			tokio::fs::remove_file(source).await
+		if metadata.is_file() || metadata.is_symlink() {
+			if metadata.is_symlink() {
+				remove_link(source).await
+			} else {
+				tokio::fs::remove_file(source).await
+			}
 		} else if metadata.is_dir() {
 			tokio::fs::remove_dir_all(source).await
 		} else {
@@ -1660,10 +1695,58 @@ impl FileCopyJob {
 	}
 }
 
+/// Move a link as a link where a rename cannot: write a link with the same
+/// target at the destination, then remove the source link. The target is
+/// never read or touched.
+async fn move_link(source: &Path, destination: &Path) -> Result<(), std::io::Error> {
+	if let Some(parent) = destination.parent() {
+		tokio::fs::create_dir_all(parent).await?;
+	}
+	#[cfg(unix)]
+	tokio::fs::symlink(tokio::fs::read_link(source).await?, destination).await?;
+	#[cfg(windows)]
+	// The same kind of link: a junction stays a junction and a directory
+	// symlink a directory symlink. Any other reparse type is refused before
+	// anything is written.
+	super::link::Link::read(source.to_path_buf())
+		.await?
+		.create(destination.to_path_buf())
+		.await?;
+	#[cfg(not(any(unix, windows)))]
+	{
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::Unsupported,
+			"links cannot be moved across volumes on this platform",
+		));
+	}
+	if let Err(error) = remove_link(source).await {
+		// Leave one link, not two.
+		let _ = remove_link(destination).await;
+		return Err(error);
+	}
+	Ok(())
+}
+
+/// Remove a link and never what it points at. Windows removes a link to a
+/// folder as a directory, so a failed file removal is retried as one there;
+/// `remove_dir` on a link removes only the link.
+async fn remove_link(link: &Path) -> Result<(), std::io::Error> {
+	match tokio::fs::remove_file(link).await {
+		Ok(()) => Ok(()),
+		#[cfg(windows)]
+		Err(_) => tokio::fs::remove_dir(link).await,
+		#[cfg(not(windows))]
+		Err(error) => Err(error),
+	}
+}
+
 /// Output from file copy job
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FileCopyOutput {
 	pub copied_count: usize,
+	/// Items left alone because something was already at the destination.
+	#[serde(default)]
+	pub skipped_count: usize,
 	pub failed_count: usize,
 	pub total_bytes: u64,
 	pub duration: Duration,
@@ -1686,6 +1769,67 @@ impl From<FileCopyOutput> for JobOutput {
 			}
 		}
 	}
+}
+
+/// Where one source lands. A local destination is normalized before the
+/// filesystem sees it, so on Windows `\\?\C:\dst/` names the folder `dst`
+/// rather than an entry called `dst/`. The separator as written still says
+/// the client means a folder, so the source takes its own name inside it even
+/// when the folder does not exist yet; the pull strategy relied on that
+/// separator before the path was normalized. Any other destination keeps its
+/// spelling and always takes the source's name, because only its own device
+/// knows what is there.
+pub(super) async fn landing(
+	destination: &SdPath,
+	name: impl AsRef<Path>,
+	sources: usize,
+) -> SdPath {
+	let name = name.as_ref();
+	let Some(written) = destination.as_local_path() else {
+		return destination.join(name);
+	};
+	let into_folder = paths::names_a_folder(written);
+	let local = paths::local_destination(destination);
+	let Some(path) = local.as_local_path() else {
+		return local.join(name);
+	};
+	let meta = tokio::fs::metadata(path).await.ok();
+	if meta.as_ref().is_some_and(|meta| meta.is_file()) {
+		// Dropped onto a file: the source lands beside it.
+		return match path.parent() {
+			Some(parent) => SdPath::local(parent.join(name)),
+			None => local,
+		};
+	}
+	if into_folder || sources > 1 || meta.is_some_and(|meta| meta.is_dir()) {
+		local.join(name)
+	} else {
+		// One source and no folder there: the destination is its new name.
+		local
+	}
+}
+
+/// Where a remote pull lands. The pull resumes and commits against one path,
+/// so a single source aimed at an existing file targets that file and the
+/// conflict policy applies to it. Every other case follows [`landing`].
+async fn pull_landing(destination: &SdPath, name: impl AsRef<Path>, sources: usize) -> SdPath {
+	let names_a_file = sources == 1
+		&& destination
+			.as_local_path()
+			.is_some_and(|written| !paths::names_a_folder(written));
+	if names_a_file {
+		let local = paths::local_destination(destination);
+		let is_file = match local.as_local_path() {
+			Some(path) => tokio::fs::metadata(path)
+				.await
+				.is_ok_and(|meta| meta.is_file()),
+			None => false,
+		};
+		if is_file {
+			return local;
+		}
+	}
+	landing(destination, name, sources).await
 }
 
 /// Backward compatibility wrapper for move operations
@@ -1727,6 +1871,7 @@ impl JobHandler for MoveJob {
 			destination: self.destination.clone(),
 			options: copy_options,
 			completed_indices: Vec::new(),
+			skipped_indices: Vec::new(),
 			started_at: Instant::now(),
 			job_metadata: super::metadata::CopyJobMetadata::new(true),
 		};
@@ -1737,6 +1882,7 @@ impl JobHandler for MoveJob {
 		// Convert output to move format
 		Ok(MoveOutput {
 			moved_count: copy_output.copied_count,
+			skipped_count: copy_output.skipped_count,
 			failed_count: copy_output.failed_count,
 			total_bytes: copy_output.total_bytes,
 			duration: copy_output.duration,
@@ -1808,6 +1954,9 @@ pub struct MoveError {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MoveOutput {
 	pub moved_count: usize,
+	/// Items left alone because something was already at the destination.
+	#[serde(default)]
+	pub skipped_count: usize,
 	pub failed_count: usize,
 	pub total_bytes: u64,
 	pub duration: Duration,
@@ -1846,6 +1995,607 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
 	use super::*;
 	use std::thread;
+
+	/// A local copy dropped onto a file lands beside it, as the preview says.
+	/// A remote pull names that file, so its resume and commit keep it.
+	#[tokio::test]
+	async fn a_remote_pull_keeps_a_named_file_a_local_copy_lands_beside() {
+		let temp = tempfile::tempdir().expect("temp dir");
+		let named = temp.path().join("named.txt");
+		std::fs::write(&named, b"there").expect("existing file");
+		let destination = SdPath::local(&named);
+		let beside = SdPath::local(temp.path().join("source.txt"));
+
+		assert_eq!(
+			landing(&destination, "source.txt", 1).await.path(),
+			beside.path()
+		);
+		assert_eq!(
+			pull_landing(&destination, "source.txt", 1).await.path(),
+			Some(&named)
+		);
+		// Several sources cannot all be one file, so the shared rule applies.
+		assert_eq!(
+			pull_landing(&destination, "source.txt", 2).await.path(),
+			beside.path()
+		);
+	}
+
+	/// A link to a folder is a folder source to the job as it is to the cycle
+	/// guard: onto a folder already there it merges, instead of failing
+	/// with "a folder is in the way of the file".
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_symlinked_folder_source_merges_into_the_folder_already_there() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = fixture.other.join("real");
+		std::fs::create_dir_all(&real).expect("real");
+		std::fs::write(real.join("from-link.txt"), b"link").expect("file");
+		let link = fixture.source.join("shared");
+		std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+		let there = fixture.destination.join("shared");
+		std::fs::create_dir_all(&there).expect("existing folder");
+		std::fs::write(there.join("kept.txt"), b"kept").expect("kept");
+
+		let job = FileCopyJob::new(
+			SdPathBatch::new(vec![SdPath::local(&link)]),
+			SdPath::local(&fixture.destination),
+		);
+		let handle = fixture
+			.library
+			.jobs()
+			.dispatch(job)
+			.await
+			.expect("dispatched");
+		tokio::time::timeout(std::time::Duration::from_secs(60), handle.wait())
+			.await
+			.expect("in time")
+			.expect("completed");
+
+		assert_eq!(
+			std::fs::read(there.join("from-link.txt")).expect("merged in"),
+			b"link"
+		);
+		assert_eq!(
+			std::fs::read(there.join("kept.txt")).expect("kept"),
+			b"kept"
+		);
+	}
+
+	/// A move takes the link itself, never the folder it points at. Onto a
+	/// folder already there it is refused, as it was before links followed
+	/// through, and the link's target keeps every file.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_moved_link_to_a_folder_does_not_merge_its_target() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = fixture.other.join("real");
+		std::fs::create_dir_all(&real).expect("real");
+		std::fs::write(real.join("from-link.txt"), b"link").expect("file");
+		let link = fixture.source.join("shared");
+		std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+		let there = fixture.destination.join("shared");
+		std::fs::create_dir_all(&there).expect("existing folder");
+		std::fs::write(there.join("kept.txt"), b"kept").expect("kept");
+
+		let job = FileCopyJob::new_move(
+			SdPathBatch::new(vec![SdPath::local(&link)]),
+			SdPath::local(&fixture.destination),
+			MoveMode::Move,
+		);
+		let handle = fixture
+			.library
+			.jobs()
+			.dispatch(job)
+			.await
+			.expect("dispatched");
+		let _ = tokio::time::timeout(std::time::Duration::from_secs(60), handle.wait())
+			.await
+			.expect("in time");
+
+		assert_eq!(
+			std::fs::read(real.join("from-link.txt")).expect("target file stays"),
+			b"link",
+			"the link's target was emptied"
+		);
+		assert!(
+			std::fs::symlink_metadata(&link)
+				.expect("link stays")
+				.is_symlink(),
+			"the link was not left in place"
+		);
+		assert!(
+			!there.join("from-link.txt").exists(),
+			"the target's contents were merged"
+		);
+		assert_eq!(
+			std::fs::read(there.join("kept.txt")).expect("kept"),
+			b"kept"
+		);
+	}
+
+	async fn run_job(fixture: &crate::ops::files::fixture::Fixture, job: FileCopyJob) -> JobOutput {
+		let handle = fixture
+			.library
+			.jobs()
+			.dispatch(job)
+			.await
+			.expect("dispatched");
+		tokio::time::timeout(std::time::Duration::from_secs(60), handle.wait())
+			.await
+			.expect("in time")
+			.expect("completed")
+	}
+
+	/// A file left alone because one is already at the destination is not
+	/// reported as copied or moved.
+	#[tokio::test]
+	async fn a_skipped_file_is_not_counted_as_copied_or_moved() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let from = fixture.source.join("a.txt");
+		std::fs::write(&from, b"new").expect("source");
+		let there = fixture.destination.join("a.txt");
+		std::fs::write(&there, b"old").expect("existing");
+
+		let copy = FileCopyJob::new(
+			SdPathBatch::new(vec![SdPath::local(&from)]),
+			SdPath::local(&fixture.destination),
+		);
+		let output = run_job(&fixture, copy).await;
+		assert!(
+			matches!(
+				output,
+				JobOutput::FileCopy {
+					copied_count: 0,
+					..
+				}
+			),
+			"a skip was counted: {output:?}"
+		);
+
+		let moving = FileCopyJob::new_move(
+			SdPathBatch::new(vec![SdPath::local(&from)]),
+			SdPath::local(&fixture.destination),
+			MoveMode::Move,
+		);
+		let output = run_job(&fixture, moving).await;
+		assert!(
+			matches!(output, JobOutput::FileMove { moved_count: 0, .. }),
+			"a skip was counted: {output:?}"
+		);
+		assert_eq!(std::fs::read(&there).expect("kept"), b"old");
+		assert_eq!(std::fs::read(&from).expect("source stays"), b"new");
+	}
+
+	/// A move that copies and deletes, as one across volumes does, takes a
+	/// link as a link, the way a rename on one volume does: the link lands
+	/// at the destination and its target is untouched. Streaming forces the
+	/// copy-and-delete path on a single test volume.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_streamed_move_of_a_link_to_a_folder_moves_the_link() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = fixture.other.join("real");
+		std::fs::create_dir_all(&real).expect("real");
+		std::fs::write(real.join("from-link.txt"), b"link").expect("file");
+		let link = fixture.source.join("shared");
+		std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+		let mut job = FileCopyJob::new_move(
+			SdPathBatch::new(vec![SdPath::local(&link)]),
+			SdPath::local(&fixture.destination),
+			MoveMode::Move,
+		);
+		job.options.copy_method = CopyMethod::Streaming;
+		run_job(&fixture, job).await;
+
+		let landed = fixture.destination.join("shared");
+		assert!(
+			std::fs::symlink_metadata(&landed)
+				.expect("something landed")
+				.is_symlink(),
+			"the link's target was copied instead of the link"
+		);
+		assert_eq!(std::fs::read_link(&landed).expect("link"), real);
+		assert!(
+			std::fs::symlink_metadata(&link).is_err(),
+			"the source link stays"
+		);
+		assert_eq!(
+			std::fs::read(real.join("from-link.txt")).expect("target untouched"),
+			b"link"
+		);
+	}
+
+	// The reparse tags `FindFirstFileW` reports, named here rather than taken
+	// from the code under test.
+	#[cfg(windows)]
+	const TAG_JUNCTION: u32 = 0xA000_0003;
+	#[cfg(windows)]
+	const TAG_SYMLINK: u32 = 0xA000_000C;
+
+	/// What kind of link is at a path. `FindFirstFileW` reports the reparse
+	/// tag without opening the link or anything it points at.
+	#[cfg(windows)]
+	fn reparse_tag(path: &Path) -> u32 {
+		use std::os::windows::ffi::OsStrExt;
+		use windows_sys::Win32::{
+			Foundation::INVALID_HANDLE_VALUE,
+			Storage::FileSystem::{
+				FindClose, FindFirstFileW, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+			},
+		};
+
+		let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+		let mut found: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+		let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut found) };
+		assert_ne!(
+			handle,
+			INVALID_HANDLE_VALUE,
+			"nothing at {}: {}",
+			path.display(),
+			std::io::Error::last_os_error()
+		);
+		unsafe { FindClose(handle) };
+		assert!(
+			found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+			"{} is not a link",
+			path.display()
+		);
+		found.dwReserved0
+	}
+
+	/// A junction made by `mklink /J`, which needs no privilege, so a
+	/// junction test never has a reason to skip.
+	#[cfg(windows)]
+	fn junction(target: &Path, at: &Path) {
+		use std::os::windows::process::CommandExt;
+
+		let plain = |path: &Path| {
+			let path = path.to_string_lossy();
+			path.strip_prefix(r"\\?\").unwrap_or(&path).to_string()
+		};
+		let output = std::process::Command::new("cmd")
+			.arg("/C")
+			.raw_arg(format!("mklink /J \"{}\" \"{}\"", plain(at), plain(target)))
+			.output()
+			.expect("cmd runs");
+		assert!(
+			output.status.success(),
+			"mklink /J failed: {}{}",
+			String::from_utf8_lossy(&output.stdout),
+			String::from_utf8_lossy(&output.stderr)
+		);
+		assert_eq!(reparse_tag(at), TAG_JUNCTION, "mklink /J made no junction");
+	}
+
+	/// A directory symlink, or `false` with the reason written to the log
+	/// when this runner lacks the symlink privilege. The reason goes
+	/// straight to stderr: the harness swallows `eprintln!` from a test that
+	/// passes, and a skip must not pass silently.
+	#[cfg(windows)]
+	fn directory_symlink_or_skip(target: &Path, at: &Path, test: &str) -> bool {
+		use std::io::Write;
+
+		match std::os::windows::fs::symlink_dir(target, at) {
+			Ok(()) => true,
+			// ERROR_PRIVILEGE_NOT_HELD
+			Err(error) if error.raw_os_error() == Some(1314) => {
+				let _ = writeln!(
+					std::io::stderr(),
+					"SKIPPED {test}: this runner lacks the privilege to create symbolic links ({error})"
+				);
+				false
+			}
+			Err(error) => panic!("symlink_dir: {error}"),
+		}
+	}
+
+	/// The source link, opened as itself and without delete sharing, so
+	/// nothing can remove it while the handle is held.
+	#[cfg(windows)]
+	fn hold_link(link: &Path) -> std::fs::File {
+		use std::os::windows::fs::OpenOptionsExt;
+		use windows_sys::Win32::Storage::FileSystem::{
+			FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+			FILE_SHARE_WRITE,
+		};
+
+		std::fs::OpenOptions::new()
+			.read(true)
+			.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+			.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+			.open(link)
+			.expect("link held")
+	}
+
+	/// A folder with one file in it, for a link to point at.
+	#[cfg(windows)]
+	fn link_target(fixture: &crate::ops::files::fixture::Fixture) -> PathBuf {
+		let real = fixture.other.join("real");
+		std::fs::create_dir_all(&real).expect("real");
+		std::fs::write(real.join("from-link.txt"), b"link").expect("file");
+		real
+	}
+
+	/// The link's target still holds exactly what it held.
+	#[cfg(windows)]
+	fn assert_target_untouched(real: &Path) {
+		let names: Vec<_> = std::fs::read_dir(real)
+			.expect("target stays")
+			.map(|entry| entry.expect("entry").file_name())
+			.collect();
+		assert_eq!(names, ["from-link.txt"], "the target's contents changed");
+		assert_eq!(
+			std::fs::read(real.join("from-link.txt")).expect("target file stays"),
+			b"link"
+		);
+	}
+
+	/// Moves `link` with the copy-and-delete path a move across volumes
+	/// takes: streaming forces it on a single test volume.
+	#[cfg(windows)]
+	async fn streamed_move(fixture: &crate::ops::files::fixture::Fixture, link: &Path) {
+		let mut job = FileCopyJob::new_move(
+			SdPathBatch::new(vec![SdPath::local(link)]),
+			SdPath::local(&fixture.destination),
+			MoveMode::Move,
+		);
+		job.options.copy_method = CopyMethod::Streaming;
+		run_job(fixture, job).await;
+	}
+
+	/// A junction moved across volumes lands as a junction, not as a
+	/// directory symlink, which would need a privilege a junction does not.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn a_streamed_move_of_a_junction_keeps_it_a_junction() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = link_target(&fixture);
+		let link = fixture.source.join("shared");
+		junction(&real, &link);
+		let target = std::fs::read_link(&link).expect("junction target");
+
+		streamed_move(&fixture, &link).await;
+
+		let landed = fixture.destination.join("shared");
+		assert_eq!(
+			reparse_tag(&landed),
+			TAG_JUNCTION,
+			"the junction landed as another kind of link"
+		);
+		assert_eq!(std::fs::read_link(&landed).expect("link"), target);
+		assert!(
+			std::fs::symlink_metadata(&link).is_err(),
+			"the source junction stays"
+		);
+		assert_target_untouched(&real);
+	}
+
+	/// A directory symlink moved across volumes lands as a directory symlink.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn a_streamed_move_of_a_directory_symlink_keeps_it_a_directory_symlink() {
+		use crate::ops::files::fixture::Fixture;
+		use std::os::windows::fs::FileTypeExt;
+
+		let fixture = Fixture::new().await;
+		let real = link_target(&fixture);
+		let link = fixture.source.join("shared");
+		if !directory_symlink_or_skip(
+			&real,
+			&link,
+			"a_streamed_move_of_a_directory_symlink_keeps_it_a_directory_symlink",
+		) {
+			return;
+		}
+		let target = std::fs::read_link(&link).expect("symlink target");
+
+		streamed_move(&fixture, &link).await;
+
+		let landed = fixture.destination.join("shared");
+		assert_eq!(
+			reparse_tag(&landed),
+			TAG_SYMLINK,
+			"the directory symlink landed as another kind of link"
+		);
+		assert!(
+			std::fs::symlink_metadata(&landed)
+				.expect("landed")
+				.file_type()
+				.is_symlink_dir(),
+			"the symlink landed as a file symlink"
+		);
+		assert_eq!(std::fs::read_link(&landed).expect("link"), target);
+		assert!(
+			std::fs::symlink_metadata(&link).is_err(),
+			"the source symlink stays"
+		);
+		assert_target_untouched(&real);
+	}
+
+	/// When the source junction cannot be removed, the junction made at the
+	/// destination is removed again: one link, never two, and the target
+	/// keeps every file.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn a_junction_whose_source_cannot_be_removed_leaves_one_link() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = link_target(&fixture);
+		let link = fixture.source.join("shared");
+		junction(&real, &link);
+		let landed = fixture.destination.join("shared");
+
+		let held = hold_link(&link);
+		let moved = move_link(&link, &landed).await;
+		drop(held);
+
+		assert!(moved.is_err(), "the source was removed while held");
+		assert!(
+			std::fs::symlink_metadata(&landed).is_err(),
+			"the new link was left beside the source"
+		);
+		assert_eq!(reparse_tag(&link), TAG_JUNCTION, "the source changed");
+		assert_target_untouched(&real);
+	}
+
+	/// The same for a directory symlink.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn a_directory_symlink_whose_source_cannot_be_removed_leaves_one_link() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = link_target(&fixture);
+		let link = fixture.source.join("shared");
+		if !directory_symlink_or_skip(
+			&real,
+			&link,
+			"a_directory_symlink_whose_source_cannot_be_removed_leaves_one_link",
+		) {
+			return;
+		}
+		let landed = fixture.destination.join("shared");
+
+		let held = hold_link(&link);
+		let moved = move_link(&link, &landed).await;
+		drop(held);
+
+		assert!(moved.is_err(), "the source was removed while held");
+		assert!(
+			std::fs::symlink_metadata(&landed).is_err(),
+			"the new link was left beside the source"
+		);
+		assert_eq!(reparse_tag(&link), TAG_SYMLINK, "the source changed");
+		assert_target_untouched(&real);
+	}
+
+	/// Job state is saved with `rmp_serde::to_vec`, which encodes fields by
+	/// position. A copy saved before `skipped_indices` existed must still
+	/// decode, so the field has to stay after every field that was there.
+	#[test]
+	fn a_job_saved_before_skipped_indices_existed_still_decodes() {
+		/// `FileCopyJob` as it was saved before `skipped_indices`.
+		#[derive(Serialize)]
+		struct SavedFileCopyJob {
+			sources: SdPathBatch,
+			destination: SdPath,
+			options: CopyOptions,
+			completed_indices: Vec<usize>,
+			job_metadata: super::super::metadata::CopyJobMetadata,
+		}
+
+		let saved = SavedFileCopyJob {
+			sources: SdPathBatch::new(vec![
+				SdPath::local("/from/a.txt"),
+				SdPath::local("/from/b.txt"),
+			]),
+			destination: SdPath::local("/to"),
+			options: CopyOptions::default(),
+			completed_indices: vec![0],
+			job_metadata: super::super::metadata::CopyJobMetadata {
+				total_bytes: 42,
+				total_file_count: 2,
+				..Default::default()
+			},
+		};
+		let bytes = rmp_serde::to_vec(&saved).expect("encoded");
+
+		let job: FileCopyJob = rmp_serde::from_slice(&bytes).expect("old state decodes");
+		assert_eq!(job.sources.paths.len(), 2);
+		assert_eq!(job.completed_indices, vec![0]);
+		assert!(job.skipped_indices.is_empty());
+		assert_eq!(job.job_metadata.total_bytes, 42);
+		assert_eq!(job.job_metadata.total_file_count, 2);
+	}
+
+	fn spelled(path: &SdPath) -> String {
+		path.as_local_path()
+			.or_else(|| path.path().map(PathBuf::as_path))
+			.map(|path| path.to_string_lossy().into_owned())
+			.unwrap_or_default()
+	}
+
+	/// A destination written with a trailing separator is a folder, so one
+	/// source lands inside it under its own name even before the folder
+	/// exists. Without the separator it is the source's new name.
+	#[tokio::test]
+	async fn a_trailing_separator_means_a_folder_for_a_local_destination() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let root = dir.path().canonicalize().expect("root");
+		let new = root.join("new");
+		let written = SdPath::local(format!("{}/", new.display()));
+		let landed = landing(&written, "a.txt", 1).await;
+		assert_eq!(landed.as_local_path(), Some(new.join("a.txt").as_path()));
+
+		let renamed = landing(&SdPath::local(&new), "a.txt", 1).await;
+		assert_eq!(renamed.as_local_path(), Some(new.as_path()));
+
+		// An existing file: the source lands beside it.
+		let file = root.join("file.txt");
+		std::fs::write(&file, b"x").expect("file");
+		let beside = landing(&SdPath::local(&file), "a.txt", 1).await;
+		assert_eq!(beside.as_local_path(), Some(root.join("a.txt").as_path()));
+	}
+
+	/// A destination on another device keeps its spelling, trailing `/`
+	/// included, and always takes the source's name, as before.
+	#[tokio::test]
+	async fn a_remote_destination_with_a_trailing_slash_is_a_folder() {
+		let remote = SdPath::physical("another-device".into(), "/remote/dst/");
+		let landed = landing(&remote, "a.txt", 1).await;
+		assert_eq!(landed.device_slug(), Some("another-device"));
+		assert_eq!(spelled(&landed), "/remote/dst/a.txt");
+		let landed = landing(&remote, "a.txt", 3).await;
+		assert_eq!(spelled(&landed), "/remote/dst/a.txt");
+	}
+
+	/// On Windows `canonicalize` returns the verbatim form, where `/` is not
+	/// a separator. Both suffixes must land in the folder `dst`, not in an
+	/// entry called `dst/`.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn a_verbatim_destination_with_a_suffix_lands_in_the_folder() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let root = dir.path().canonicalize().expect("root");
+		assert!(
+			root.to_string_lossy().starts_with(r"\\?\"),
+			"{}",
+			root.display()
+		);
+		let dst = root.join("dst");
+		std::fs::create_dir_all(&dst).expect("dst");
+		let expected = format!(r"{}\a.txt", dst.display());
+		for suffix in ["/", r"\"] {
+			let written = SdPath::local(format!("{}{suffix}", dst.display()));
+			for sources in [1, 2] {
+				let landed = landing(&written, "a.txt", sources).await;
+				assert_eq!(spelled(&landed), expected, "suffix {suffix:?}");
+			}
+			// Before the folder exists the suffix still names it.
+			let missing = SdPath::local(format!(r"{}\new{suffix}", root.display()));
+			let landed = landing(&missing, "a.txt", 1).await;
+			assert_eq!(
+				spelled(&landed),
+				format!(r"{}\new\a.txt", root.display()),
+				"suffix {suffix:?}"
+			);
+		}
+	}
 
 	#[test]
 	fn test_speed_tracker_creation() {

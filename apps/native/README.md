@@ -43,10 +43,11 @@ To add to a shared list, add one line:
 ## Develop
 
 ```sh
+# apps/native is its own cargo workspace: run these from apps/native
 cargo run -p sd-native                       # waits for a daemon on the default port
 cargo test -p sd-native -p sd-native-ui -p sd-native-theme -p sd-native-services -p sd-native-platform
-apps/native/scripts/preview-linux.sh render --out /tmp/previews
-apps/native/scripts/one-gpui.sh              # exactly one gpui in the graph
+scripts/preview-linux.sh render --out /tmp/previews
+scripts/one-gpui.sh                          # exactly one gpui in the graph
 ```
 
 A build that is not a packaged app never starts a daemon. It waits for one at
@@ -57,3 +58,12 @@ Every native crate carries the same `[lints]` table: no `unsafe`, `todo!`,
 `unimplemented!`, `dbg!` or printing (use `tracing`), and the UI crates deny
 string slicing. The `preview` feature exists for the preview crate alone; a
 release build that enables it does not compile.
+
+## CI
+
+`.github/workflows/client-ci.yml` runs the client lane: format and the dependency skew check on Linux, clippy and tests on macOS, a Linux build, and the preview gallery.
+
+`sd-client` and `sd-core-types` build in both the root workspace and `apps/native`, each from its own `Cargo.lock`, while `core/tests/native_wire_test.rs` runs only against the root versions. `scripts/dep-skew.sh` runs `cargo metadata --locked` in both and lists every package in those two crates' dependency closure that resolves to a different version in each. It needs no build. The policy:
+
+- Crates that affect wire encoding (`serde`, `serde_core`, `serde_derive`, `serde_json`, `uuid`, `chrono`, `rmp-serde`, `bincode`, `base64`, `hex`, `url`) must resolve to the same version. The CI step fails if they differ. To fix it, run `cargo update -p <crate> --precise <version>` in the workspace that is behind. To cover another crate, add it to `WIRE` in the script.
+- Every other package is reported and never fails the check.

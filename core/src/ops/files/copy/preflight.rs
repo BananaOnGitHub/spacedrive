@@ -15,6 +15,8 @@ use super::{
 	action::{FileConflictResolution, FileCopyAction},
 	database::CopyDatabaseQuery,
 	input::FileCopyInput,
+	job::landing,
+	paths,
 	routing::CopyStrategyRouter,
 };
 use crate::{
@@ -62,30 +64,169 @@ impl PreviewableAction for FileCopyAction {
 crate::register_validate!(FileCopyAction, "files.copy");
 crate::register_preview!(FileCopyAction, "files.copy");
 
-/// Where each source is written: at its own name in the destination, or at the
-/// destination itself for one source given a new name.
-async fn targets(input: &FileCopyInput, destination: &Path) -> Vec<(SdPath, PathBuf)> {
-	let destination_is_dir = tokio::fs::metadata(destination)
-		.await
-		.is_ok_and(|meta| meta.is_dir());
-	let as_new_name = input.sources.paths.len() == 1 && !destination_is_dir;
-	input
-		.sources
-		.paths
+/// The sources that are folders and hold the destination, so that writing
+/// into the destination would write into the folder being read.
+///
+/// This is the one cycle check: the preflight reports it as a finding and
+/// `files.copy` refuses it when the action is built, so no client can start a
+/// copy that recurses. A move shares it, because a streaming move copies
+/// before it deletes.
+///
+/// Both sides are normalized and canonicalized, so `..`, symlinks, a trailing
+/// separator or `/` in a Windows path cannot hide a cycle, then compared by
+/// path component, so `/a/foo` into `/a/foobar` is not one. On Windows the
+/// comparison ignores case and matches a verbatim `\\?\` path to its plain
+/// form. A destination that does not exist yet is resolved
+/// through its nearest existing parent. Only paths on this device are checked:
+/// a source or destination on another device or in the cloud is copied
+/// through a transfer rather than read from this filesystem, and cannot hold
+/// the destination here. A source that is missing is left to the callers'
+/// own missing-source errors.
+///
+/// A copy follows a link, so a link to a folder is a folder source. A move
+/// takes the link itself, as the job does, so a link is never a folder
+/// source there: moving a link into the folder it points at reads nothing
+/// beneath the destination. The destination is resolved through links
+/// either way, so a link at the destination cannot hide a cycle.
+pub(super) fn cyclic_sources(
+	sources: &[SdPath],
+	destination: &SdPath,
+	moving: bool,
+) -> Vec<SdPath> {
+	let Some(destination) = destination.as_local_path() else {
+		return Vec::new();
+	};
+	let destination = resolve(&paths::normalize(destination));
+	sources
 		.iter()
-		.filter_map(|source| {
-			let path = source.as_local_path()?;
-			let target = if as_new_name {
-				destination.to_path_buf()
-			} else {
-				destination.join(path.file_name()?)
+		.filter(|source| {
+			let Some(path) = source.as_local_path() else {
+				return false;
 			};
-			Some((source.clone(), target))
+			let path = paths::normalize(path);
+			let meta = if moving {
+				std::fs::symlink_metadata(&path)
+			} else {
+				std::fs::metadata(&path)
+			};
+			let is_folder = meta.is_ok_and(|meta| meta.is_dir());
+			is_folder
+				&& std::fs::canonicalize(&path)
+					.is_ok_and(|canonical| paths::is_within(&destination, &canonical))
 		})
+		.cloned()
 		.collect()
 }
 
+/// [`cyclic_sources`] on the blocking pool. Its filesystem calls block, so an
+/// async caller must not make them on an executor thread.
+async fn cyclic_sources_off_thread(
+	sources: &[SdPath],
+	destination: &SdPath,
+	moving: bool,
+) -> Result<Vec<SdPath>, ActionError> {
+	let (sources, destination) = (sources.to_vec(), destination.clone());
+	tokio::task::spawn_blocking(move || cyclic_sources(&sources, &destination, moving))
+		.await
+		.map_err(|error| ActionError::Internal(format!("cycle check did not finish: {error}")))
+}
+
+/// Refuse a request whose destination is, or sits inside, one of its folder
+/// sources. This is the shared check for every async caller that starts a
+/// copy or move: `files.copy`'s execute, and `files.createFolder` with items,
+/// which builds its own move job and never passes `files.copy`'s builder.
+pub(in crate::ops::files) async fn refuse_cycle(
+	sources: &[SdPath],
+	destination: &SdPath,
+	moving: bool,
+) -> Result<(), ActionError> {
+	match cyclic_sources_off_thread(sources, destination, moving)
+		.await?
+		.first()
+	{
+		Some(source) => Err(ActionError::InvalidInput(super::action::cycle_message(
+			source,
+		))),
+		None => Ok(()),
+	}
+}
+
+/// A path as the filesystem spells it: canonical where it exists, and the
+/// canonical nearest existing ancestor plus the names beneath it where it
+/// does not.
+///
+/// A `..` is resolved against the name before it, as the OS would, rather
+/// than dropped: the ancestor search pops a trailing `..` and cancels the
+/// next missing name against it, so what is left to try is a real path. A
+/// symlink in the part that exists is therefore still followed, which a
+/// purely lexical fold of the whole path would skip.
+fn resolve(path: &Path) -> PathBuf {
+	use std::path::Component;
+	let mut missing = Vec::new();
+	let mut cancelled = 0usize;
+	let mut existing = path.to_path_buf();
+	loop {
+		if let Ok(mut canonical) = std::fs::canonicalize(&existing) {
+			// Dots the missing names did not absorb climb out of the part
+			// that exists.
+			for _ in 0..cancelled {
+				canonical.pop();
+			}
+			return missing
+				.iter()
+				.rev()
+				.fold(canonical, |resolved, name| resolved.join(name));
+		}
+		match existing.components().next_back() {
+			Some(Component::Normal(name)) => {
+				if cancelled > 0 {
+					cancelled -= 1;
+				} else {
+					missing.push(name.to_os_string());
+				}
+			}
+			Some(Component::ParentDir) => cancelled += 1,
+			Some(Component::CurDir) => {}
+			// A root or prefix that cannot be canonicalized, or nothing
+			// left: nothing on disk anchors the rest, so keep it as spelled.
+			_ => {
+				let mut resolved = existing;
+				for _ in 0..cancelled {
+					resolved.push("..");
+				}
+				return missing
+					.iter()
+					.rev()
+					.fold(resolved, |resolved, name| resolved.join(name));
+			}
+		}
+		existing.pop();
+	}
+}
+
+/// Where each source is written: at its own name in the destination, or at the
+/// destination itself for one source given a new name. This is the job's own
+/// rule, so the preview and the copy land each source at the same path.
+async fn targets(input: &FileCopyInput) -> Vec<(SdPath, PathBuf)> {
+	let count = input.sources.paths.len();
+	let mut out = Vec::with_capacity(count);
+	for source in &input.sources.paths {
+		let Some(path) = source.as_local_path() else {
+			continue;
+		};
+		let name = path.file_name().unwrap_or_default();
+		let target = landing(&input.destination, name, count).await;
+		if let Some(target) = target.as_local_path() {
+			out.push((source.clone(), target.to_path_buf()));
+		}
+	}
+	out
+}
+
 async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validation, ActionError> {
+	let mut input = input.clone();
+	paths::normalize_sources(&mut input);
+	let input = &input;
 	let mut findings = Vec::new();
 	let mut facts = ExecutionFacts {
 		executes_on: ctx.executes_on(),
@@ -117,6 +258,7 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 	let Some(destination) = input.destination.as_local_path() else {
 		return Ok(Validation { findings, facts });
 	};
+	let destination = &paths::normalize(destination);
 	let destination_exists = tokio::fs::metadata(destination).await.is_ok();
 	if !destination_exists {
 		let parent_exists = destination.parent().is_some_and(|parent| parent.exists());
@@ -131,6 +273,9 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 		}
 	}
 
+	let cyclic =
+		cyclic_sources_off_thread(&input.sources.paths, &input.destination, input.move_files)
+			.await?;
 	let mut local = Vec::new();
 	for source in &input.sources.paths {
 		let Some(path) = source.as_local_path() else {
@@ -138,13 +283,22 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 		};
 		match tokio::fs::symlink_metadata(path).await {
 			Ok(meta) => {
-				if meta.is_dir() && destination.starts_with(path) {
+				if cyclic.contains(source) {
 					findings.push(
 						Finding::error(CYCLE, "a folder cannot be copied into itself")
 							.at(source.clone()),
 					);
 				}
-				local.push((source.clone(), path.to_path_buf(), meta));
+				// A copy follows a link to a folder and merges it as one,
+				// as the job does; a move takes the link itself.
+				let is_dir = if input.move_files || !meta.is_symlink() {
+					meta.is_dir()
+				} else {
+					tokio::fs::metadata(path)
+						.await
+						.is_ok_and(|meta| meta.is_dir())
+				};
+				local.push((source.clone(), path.to_path_buf(), is_dir));
 			}
 			Err(_) => findings.push(
 				Finding::error(SOURCE_MISSING, "a source is not on this device right now")
@@ -154,10 +308,10 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 	}
 
 	let keeps_both = input.on_conflict == Some(FileConflictResolution::AutoModifyName);
-	for (source, target) in targets(input, destination).await {
+	for (source, target) in targets(input).await {
 		let is_dir = local
 			.iter()
-			.any(|(known, _, meta)| *known == source && meta.is_dir());
+			.any(|(known, _, is_dir)| *known == source && *is_dir);
 		if is_dir
 			&& tokio::fs::metadata(&target)
 				.await
@@ -239,11 +393,14 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 }
 
 async fn preview(input: &FileCopyInput, ctx: &PreviewContext) -> Result<FsPlan, ActionError> {
-	let destination = input
-		.destination
-		.as_local_path()
-		.ok_or_else(|| ActionError::InvalidInput("the destination is not on this device".into()))?
-		.to_path_buf();
+	let mut input = input.clone();
+	paths::normalize_sources(&mut input);
+	let input = &input;
+	if input.destination.as_local_path().is_none() {
+		return Err(ActionError::InvalidInput(
+			"the destination is not on this device".into(),
+		));
+	}
 	let policy = match input.on_conflict {
 		Some(FileConflictResolution::Overwrite) => MergeConflictPolicy::Overwrite,
 		Some(FileConflictResolution::AutoModifyName) => MergeConflictPolicy::KeepBoth,
@@ -252,7 +409,7 @@ async fn preview(input: &FileCopyInput, ctx: &PreviewContext) -> Result<FsPlan, 
 	};
 	let mut planner = Planner::new(ctx, policy, false);
 
-	for (source, target) in targets(input, &destination).await {
+	for (source, target) in targets(input).await {
 		let Some(path) = source.as_local_path() else {
 			return Err(ActionError::InvalidInput(format!(
 				"{source} is not on this device; its plan cannot be read from this index"
@@ -261,6 +418,20 @@ async fn preview(input: &FileCopyInput, ctx: &PreviewContext) -> Result<FsPlan, 
 		let meta = tokio::fs::symlink_metadata(path).await.map_err(|_| {
 			ActionError::InvalidInput(format!("{source} is not on this device right now"))
 		})?;
+		// A copy follows a link, as the job does: a link to a folder plans
+		// as its target's files and a link to a file as that file. A move
+		// takes the link itself.
+		let (source, meta) = if meta.is_symlink() && !input.move_files {
+			match (
+				tokio::fs::metadata(path).await,
+				tokio::fs::canonicalize(path).await,
+			) {
+				(Ok(followed), Ok(target)) => (SdPath::local(target), followed),
+				_ => (source, meta),
+			}
+		} else {
+			(source, meta)
+		};
 		let existing = tokio::fs::symlink_metadata(&target).await.ok();
 		// Keeping both writes the source beside whatever holds its name, so
 		// the plan is a create at the numbered name, as the job writes it.
@@ -365,6 +536,115 @@ async fn assertions_beneath(ctx: &PreviewContext, source: &SdPath) -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+	/// `..` in a path that does not exist is resolved against the name
+	/// before it, and a link in the part that exists is still followed.
+	mod resolving {
+		use super::super::{cyclic_sources, resolve};
+		use crate::domain::SdPath;
+
+		fn root() -> (tempfile::TempDir, std::path::PathBuf) {
+			let dir = tempfile::tempdir().expect("tempdir");
+			let root = dir.path().canonicalize().expect("canonical root");
+			std::fs::create_dir_all(root.join("foo/sub")).expect("foo/sub");
+			std::fs::create_dir_all(root.join("foobar")).expect("foobar");
+			(dir, root)
+		}
+
+		#[test]
+		fn a_dot_dot_after_a_missing_name_cancels_that_name() {
+			let (_dir, root) = root();
+			assert_eq!(
+				resolve(&root.join("foo/missing/../new")),
+				root.join("foo/new")
+			);
+			assert_eq!(
+				resolve(&root.join("foo/a/b/../../c/../d")),
+				root.join("foo/d")
+			);
+			// Several `..` climb out of the existing part too.
+			assert_eq!(
+				resolve(&root.join("foo/missing/../../foobar/new")),
+				root.join("foobar/new")
+			);
+		}
+
+		#[test]
+		fn a_dot_dot_that_ends_the_path_is_resolved() {
+			let (_dir, root) = root();
+			assert_eq!(resolve(&root.join("foo/missing/..")), root.join("foo"));
+		}
+
+		#[test]
+		fn a_missing_destination_with_dot_dot_is_checked_against_the_source() {
+			let (_dir, root) = root();
+			let foo = SdPath::local(root.join("foo"));
+			// Lands in foo/new once the `..` is folded.
+			let cyclic = cyclic_sources(
+				std::slice::from_ref(&foo),
+				&SdPath::local(root.join("foo/missing/../new")),
+				false,
+			);
+			assert_eq!(cyclic, vec![foo.clone()]);
+			// Lands in foobar/new: not inside foo.
+			let cyclic = cyclic_sources(
+				std::slice::from_ref(&foo),
+				&SdPath::local(root.join("foo/missing/../../foobar/new")),
+				false,
+			);
+			assert!(cyclic.is_empty(), "{cyclic:?}");
+		}
+
+		#[cfg(unix)]
+		#[test]
+		fn a_link_before_a_missing_dot_dot_is_still_followed() {
+			let (_dir, root) = root();
+			// foobar/link -> foo/sub, so foobar/link/missing/../new is
+			// foo/sub/new. Folding the whole path by name would give
+			// foobar/link/new and miss the cycle.
+			std::os::unix::fs::symlink(root.join("foo/sub"), root.join("foobar/link"))
+				.expect("symlink");
+			let foo = SdPath::local(root.join("foo"));
+			let destination = SdPath::local(root.join("foobar/link/missing/../new"));
+			assert_eq!(
+				resolve(&root.join("foobar/link/missing/../new")),
+				root.join("foo/sub/new")
+			);
+			assert_eq!(
+				cyclic_sources(std::slice::from_ref(&foo), &destination, false),
+				vec![foo.clone()]
+			);
+			// A move of a real folder resolves the destination the same way.
+			assert_eq!(
+				cyclic_sources(std::slice::from_ref(&foo), &destination, true),
+				vec![foo]
+			);
+		}
+
+		#[cfg(unix)]
+		#[test]
+		fn a_symlinked_folder_source_is_a_folder_source() {
+			let (_dir, root) = root();
+			// foobar/linked -> foo, copied into foo/sub: the copy follows
+			// the link, so it reads foo while writing into it.
+			std::os::unix::fs::symlink(root.join("foo"), root.join("foobar/linked"))
+				.expect("symlink");
+			let linked = SdPath::local(root.join("foobar/linked"));
+			let cyclic = cyclic_sources(
+				std::slice::from_ref(&linked),
+				&SdPath::local(root.join("foo/sub")),
+				false,
+			);
+			assert_eq!(cyclic, vec![linked.clone()]);
+			// A move takes the link itself, which holds nothing beneath it.
+			let cyclic = cyclic_sources(
+				std::slice::from_ref(&linked),
+				&SdPath::local(root.join("foo/sub")),
+				true,
+			);
+			assert!(cyclic.is_empty(), "{cyclic:?}");
+		}
+	}
 	use sd_store::file::FileKind;
 
 	use super::*;
@@ -574,6 +854,116 @@ mod tests {
 		);
 		assert_eq!(plan.summary.creates.files, 1);
 		assert_eq!(plan.summary.directories_created, 1);
+	}
+
+	/// A copy follows a link, so a link to a folder copied onto a folder of
+	/// its name plans the merge the job runs, not a file-vs-folder conflict.
+	/// A move takes the link itself, which the job refuses onto a folder, so
+	/// its plan keeps the conflict.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_copied_link_to_a_folder_plans_the_merge_the_job_runs() {
+		let fixture = Fixture::new().await;
+		let file = FileKind::File;
+		let real = [("real/from-link.txt", file, 4, T, Some("l"), None, None)];
+		fixture.materialize(&fixture.other, &real);
+		fixture.index(&fixture.other, &real).await;
+		let link = fixture.source.join("shared");
+		std::os::unix::fs::symlink(fixture.other.join("real"), &link).expect("symlink");
+		let there = [("shared/kept.txt", file, 2, T, Some("k"), None, None)];
+		fixture.materialize(&fixture.destination, &there);
+		fixture.index(&fixture.destination, &there).await;
+		let shared = fixture.destination.join("shared");
+
+		let copy = input(&[&link], &fixture.destination);
+		let validation = validate(&copy, &fixture.preview())
+			.await
+			.expect("validated");
+		assert!(!validation.refuses(), "{:?}", validation.findings);
+		assert!(
+			validation
+				.findings
+				.iter()
+				.any(|finding| finding.code == FOLDER_COLLISION),
+			"the collision is named: {:?}",
+			validation.findings
+		);
+		let plan = preview(&copy, &fixture.preview()).await.expect("planned");
+		assert!(
+			!matches!(change_at(&plan, &shared), Some(ChangeKind::Conflict { .. })),
+			"{:?}",
+			plan.changes
+		);
+		assert_eq!(
+			change_at(&plan, &shared.join("from-link.txt")),
+			Some(&ChangeKind::Create { size: 4 })
+		);
+
+		let mut moving = copy.clone();
+		moving.move_files = true;
+		let plan = preview(&moving, &fixture.preview()).await.expect("planned");
+		assert_eq!(
+			change_at(&plan, &shared),
+			Some(&ChangeKind::Conflict {
+				kind: crate::ops::files::plan::ConflictKind::FileVsDirectory
+			})
+		);
+	}
+
+	/// A destination written with a trailing separator plans the same
+	/// landing as the bare folder. On Windows it is also written in the
+	/// verbatim `\\?\` form that `canonicalize` returns, where `/` is not a
+	/// separator, so the `\\?\C:\...\dst/` and `\\?\C:\...\dst\` cases run
+	/// end to end through validation and preview there.
+	#[tokio::test]
+	async fn a_destination_with_a_separator_suffix_plans_inside_the_folder() {
+		let fixture = Fixture::new().await;
+		let file = FileKind::File;
+		let source = [("a.txt", file, 4, T, Some("a"), None, None)];
+		fixture.materialize(&fixture.source, &source);
+		fixture.index(&fixture.source, &source).await;
+		fixture.index(&fixture.destination, &[]).await;
+
+		let from = fixture.source.join("a.txt");
+		let mut written = vec![format!("{}/", fixture.destination.display())];
+		if cfg!(windows) {
+			let verbatim = fixture.destination.canonicalize().expect("canonical");
+			assert!(
+				verbatim.to_string_lossy().starts_with(r"\\?\"),
+				"{}",
+				verbatim.display()
+			);
+			written.push(format!(r"{}\", fixture.destination.display()));
+			written.push(format!("{}/", verbatim.display()));
+			written.push(format!(r"{}\", verbatim.display()));
+		}
+		for written in written {
+			let copy = input(&[&from], std::path::Path::new(&written));
+			let validation = validate(&copy, &fixture.preview())
+				.await
+				.expect("validated");
+			assert!(
+				!validation.refuses(),
+				"{written}: {:?}",
+				validation.findings
+			);
+			let plan = preview(&copy, &fixture.preview()).await.expect("planned");
+			// The landing is `dst\a.txt` in whichever spelling was written,
+			// never an entry called `dst/`.
+			let landed = paths::normalize(std::path::Path::new(&written)).join("a.txt");
+			assert!(
+				paths::is_within(&landed, &fixture.destination.join("a.txt")),
+				"{written}: {}",
+				landed.display()
+			);
+			assert_eq!(
+				change_at(&plan, &landed),
+				Some(&ChangeKind::Create { size: 4 }),
+				"{written}: {:?}",
+				plan.changes
+			);
+			assert_eq!(plan.summary.creates.files, 1, "{written}");
+		}
 	}
 
 	/// A single file moved to a new name is one move in the plan, and a

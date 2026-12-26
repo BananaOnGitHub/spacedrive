@@ -1,12 +1,17 @@
 //! # Shell
 //!
-//! The window frame every surface lives in: the title bar and the content
-//! pane. Until a surface exists the pane shows the daemon's state, and once
-//! connected, the library the app is on. The shell only composes; a surface
-//! gets its own folder beside this one and renders into the pane.
+//! The window frame every surface lives in, React's `ShellLayout` in its
+//! inset mode with glass off: the sidebar on the left, and the workspace, an
+//! inset rounded panel holding the toolbar and the content pane. Until a
+//! surface exists the pane shows the daemon's state, and once connected, the
+//! library the app is on. The shell only composes: each wave-1 surface is a
+//! crate with its own view, mounted here at a fixed point (the sidebar
+//! column, the top bar, the explorer pane, the inspector beside it, and the
+//! Quick Preview layer over everything). Until a surface lands its view is
+//! empty, and the status beside it stays in place.
 
+pub mod layout;
 mod status;
-mod titlebar;
 
 #[cfg(feature = "preview")]
 pub mod scenes;
@@ -16,19 +21,82 @@ use gpui::{
 	IntoElement, ParentElement as _, Render, Styled as _, Window,
 };
 
+use sd_native_explorer::search::SearchField;
+use sd_native_explorer::ExplorerPane;
+use sd_native_inspector::InspectorPanel;
+use sd_native_model::{ExplorerMode, ExplorerSession};
+use sd_native_quickpreview::QuickPreviewLayer;
+use sd_native_sidebar::Sidebar;
+use sd_native_topbar::TopBar;
+
+use sd_native_services::wire::SdPath;
 use sd_native_services::ConnectionState;
 use sd_native_theme::ActiveTheme as _;
 
+use layout::{TOOLBAR_HEIGHT, WORKSPACE_BORDER, WORKSPACE_INSET, WORKSPACE_RADIUS};
+
+/// Install every surface's globals and key bindings. Call once at startup,
+/// before any window opens.
+pub fn register(cx: &mut App) {
+	sd_native_model::register(cx);
+	sd_native_thumbs::register(cx);
+	sd_native_sidebar::register(cx);
+	sd_native_topbar::register(cx);
+	sd_native_explorer::register(cx);
+	sd_native_inspector::register(cx);
+	sd_native_quickpreview::register(cx);
+}
+
+/// The folder a window opens on until the sidebar and the listing (W1-2)
+/// choose it: the user's home folder on this device.
+fn start_path() -> SdPath {
+	SdPath::Physical {
+		device_slug: "local".into(),
+		path: std::env::var_os("HOME").map_or_else(|| "/".into(), Into::into),
+	}
+}
+
+/// The surfaces the shell mounts, one view each.
+struct Mounts {
+	sidebar: Entity<Sidebar>,
+	top_bar: Entity<TopBar>,
+	explorer: Entity<ExplorerPane>,
+	inspector: Entity<InspectorPanel>,
+	quick_preview: Entity<QuickPreviewLayer>,
+}
+
 pub struct Shell {
 	connection: Entity<ConnectionState>,
+	mounts: Mounts,
 	focus: FocusHandle,
 }
 
 impl Shell {
 	pub fn new(connection: Entity<ConnectionState>, cx: &mut Context<Self>) -> Self {
 		cx.observe(&connection, |_, _, cx| cx.notify()).detach();
+		// The place the pane starts on, until the sidebar and the listing (W1-2)
+		// choose it: the user's home folder on this device.
+		let session = cx.new(|_| ExplorerSession::new(ExplorerMode::Browse(start_path())));
+		let top_bar = TopBar::build(session.clone(), cx);
+		// The search field stands where the top bar's search button is.
+		let search = SearchField::build(session.clone(), cx);
+		top_bar.update(cx, |top_bar, cx| top_bar.set_search_slot(search, cx));
+		let mounts = Mounts {
+			sidebar: Sidebar::build(cx),
+			top_bar,
+			explorer: ExplorerPane::build(session.clone(), cx),
+			inspector: InspectorPanel::build(cx),
+			quick_preview: QuickPreviewLayer::build(cx),
+		};
+		mounts.sidebar.update(cx, |sidebar, cx| {
+			sidebar.set_session(session, cx);
+			if sd_native_platform::chrome().transparent_titlebar {
+				sidebar.set_top_inset(layout::NAV_PADDING_TOP_UNDER_CHROME, cx);
+			}
+		});
 		Shell {
 			connection,
+			mounts,
 			focus: cx.focus_handle(),
 		}
 	}
@@ -53,22 +121,83 @@ impl Render for Shell {
 	fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		let state = self.connection.read(cx).clone();
 		let theme = cx.theme();
+		// `text-sidebar-ink relative flex h-screen flex-col overflow-hidden`,
+		// `bg-sidebar` when inset (`ShellLayout.tsx:111-112`), then `flex
+		// min-h-0 flex-1 overflow-hidden` (`ShellLayout.tsx:116`).
 		div()
 			.track_focus(&self.focus)
+			.relative()
 			.size_full()
 			.flex()
 			.flex_col()
-			.bg(theme.app)
-			.text_color(theme.ink)
+			.overflow_hidden()
+			.bg(theme.sidebar)
+			.text_color(theme.sidebar_ink)
 			.text_size(theme.text_sm)
-			.child(titlebar::render(&state, cx))
 			.child(
 				div()
 					.flex_1()
+					.min_h_0()
 					.flex()
-					.items_center()
-					.justify_center()
-					.child(status::render(&state)),
+					.overflow_hidden()
+					.child(self.mounts.sidebar.clone())
+					.child(workspace(&state, &self.mounts, cx)),
 			)
+			.child(self.mounts.quick_preview.clone())
 	}
+}
+
+/// `flex min-h-0 min-w-0 flex-1`, and when inset `border-app-line bg-app
+/// relative my-[10px] mr-[10px] overflow-hidden rounded-2xl border`
+/// (`ShellLayout.tsx:143-145`). The sidebar is always shown here, so
+/// `ml-[10px]` (`ShellLayout.tsx:146`) never applies.
+fn workspace(state: &ConnectionState, mounts: &Mounts, cx: &App) -> impl IntoElement {
+	let theme = cx.theme();
+	div()
+		.relative()
+		.flex_1()
+		.min_w_0()
+		.min_h_0()
+		.flex()
+		.my(WORKSPACE_INSET)
+		.mr(WORKSPACE_INSET)
+		.overflow_hidden()
+		.rounded(WORKSPACE_RADIUS)
+		.border(WORKSPACE_BORDER)
+		.border_color(theme.app_line)
+		.bg(theme.app)
+		.text_color(theme.ink)
+		.child(mounts.top_bar.clone())
+		.child(
+			// `relative flex min-w-0 flex-1 flex-col overflow-hidden pt-12`
+			// (`ShellLayout.tsx:187`).
+			div()
+				.relative()
+				.flex_1()
+				.min_w_0()
+				.flex()
+				.flex_col()
+				.overflow_hidden()
+				.pt(TOOLBAR_HEIGHT)
+				.child(
+					div()
+						.relative()
+						.flex_1()
+						.min_h_0()
+						.flex()
+						.child(
+							div()
+								.relative()
+								.flex_1()
+								.min_w_0()
+								.flex()
+								.items_center()
+								.justify_center()
+								.child(status::render(state))
+								// The explorer pane, over the status until its views land.
+								.child(div().absolute().inset_0().child(mounts.explorer.clone())),
+						)
+						.child(mounts.inspector.clone()),
+				),
+		)
 }

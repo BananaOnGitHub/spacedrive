@@ -27,7 +27,7 @@ cargo run --bin generate_typescript_types   # -> packages/ts-client/src/generate
 
 After rebuilding the daemon, restart it so clients use the new code: `just cli restart`.
 
-The Tauri app and `apps/native` (gpui) are excluded from default cargo builds. Run Tauri via `just dev-desktop`; run the native app with `cargo run --release -p sd-native`.
+The Tauri app and `apps/native` (gpui) are excluded from default cargo builds. Run Tauri via `just dev-desktop`; run the native app with `cd apps/native && cargo run --release -p sd-native`; it is its own cargo workspace with its own Cargo.lock.
 
 Never run `cargo clean` without asking.
 
@@ -39,7 +39,7 @@ Daemon-client: one `sd-daemon` process owns the core; the CLI, Tauri desktop app
 - `crates/` — supporting crates. `crates/store` is the source store (one SQLite file per source, `record`/facet/`content`/`edge` tables) that is replacing the old `entry`/`location` schema. `crates/sdk` + `sdk-macros` are the WASM extension SDK.
 - `adapters/` — non-filesystem sources (gmail, slack, obsidian, etc.); an adapter source differs from a filesystem source only in ingest.
 - `apps/` — cli, server, tauri (primary desktop app), mobile, native (gpui client), web.
-- `packages/` — TypeScript: `interface` (React UI), `ts-client` (generated from Rust via Specta), `ui`, plus `swift-client` for the iOS/macOS prototypes.
+- `packages/` — TypeScript: `interface` (React UI), `ts-client` (generated from Rust via Specta), `ui`.
 - `extensions/` — WASM extensions built against the SDK (excluded from the workspace; built with `--target wasm32-unknown-unknown`).
 
 Operations register through `register_query!` / `register_library_action!` / `register_core_action!` macros; the `inventory` crate collects them into global registries at startup (`core/src/infra/wire/registry.rs`). Never implement `Wire` manually.

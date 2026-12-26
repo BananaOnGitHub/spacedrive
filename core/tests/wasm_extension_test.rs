@@ -159,6 +159,8 @@ async fn list_directory(
 		include_hidden: Some(false),
 		sort_by: DirectorySortBy::Name,
 		overlay: None,
+		offset: None,
+		after: None,
 	})
 	.unwrap()
 	.execute(core.context.clone(), session)
@@ -956,6 +958,10 @@ async fn extension_job_tags_records_sets_fields_and_dispatches() {
 	)
 	.await;
 	assert_eq!(counter.name, "wasm_job");
+	// `log` above was snapshotted when the tag job ended, before the dispatched
+	// counter had necessarily run. The counter's own output only exists once it
+	// has Completed, so read the shared log again now.
+	let log = guest_log.lock().unwrap().clone();
 	assert!(log.contains("Completed processing 5 items"), "{log}");
 
 	// The same module under a manifest without the grants is refused

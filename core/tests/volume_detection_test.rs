@@ -3,6 +3,7 @@
 //! These tests verify that the volume detection system correctly identifies volumes,
 //! resolves paths to their storage locations, and selects optimal copy strategies.
 
+#[cfg(target_os = "macos")]
 use sd_core::{
 	device::get_current_device_slug,
 	domain::addressing::SdPath,
@@ -13,7 +14,9 @@ use sd_core::{
 		VolumeManager,
 	},
 };
+#[cfg(target_os = "macos")]
 use std::{path::PathBuf, sync::Arc};
+#[cfg(target_os = "macos")]
 use uuid::Uuid;
 
 /// Test volume detection on macOS
@@ -229,7 +232,7 @@ async fn test_same_physical_storage_detection() {
 		// Only test if both paths exist
 		if path1.exists() && path2.exists() {
 			let same_storage = volume_manager.same_physical_storage(&path1, &path2).await;
-			let status = if same_storage == expected { "" } else { "" };
+			let status = "";
 
 			println!(
 				"  {} {} <-> {} = {} (expected: {}) - {}",
@@ -295,7 +298,7 @@ async fn test_copy_strategy_selection() {
 			let dest_sdpath = SdPath::new(device_slug, dest_path.clone());
 
 			// Test strategy selection
-			let strategy = CopyStrategyRouter::select_strategy(
+			let _strategy = CopyStrategyRouter::select_strategy(
 				&source_sdpath,
 				&dest_sdpath,
 				false, // is_move = false

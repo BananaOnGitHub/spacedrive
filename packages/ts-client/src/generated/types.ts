@@ -2289,7 +2289,18 @@ folders_first: boolean | null;
  * The handle of a previewed plan. Through it the listing is the
  * directory as it would look after that operation
  */
-overlay?: string | null };
+overlay?: string | null; 
+/**
+ * Rows to skip before the page starts, counted after `after` when both
+ * are given. Absent is no skip.
+ */
+offset?: number | null; 
+/**
+ * The `next` cursor of the page before this one: the page starts at
+ * the first row after the one it names, in the same order. A cursor
+ * keeps its place while the directory changes underneath it.
+ */
+after?: string | null };
 
 /**
  * Output containing directory contents
@@ -2318,7 +2329,12 @@ overlay?: OverlaidRow[];
  * empty because nothing could be read, not because the folder is, and
  * it fills in once access is granted.
  */
-awaiting_permission?: boolean };
+awaiting_permission?: boolean; 
+/**
+ * Where the next page starts, to pass back as `after`. Absent on the
+ * last page.
+ */
+next?: string | null };
 
 export type DirectoryPage = { version: number; source_device_id: string; serving_library_id: string; source_id: string; source_relative_segments: string[]; directory_binding: string; entries: EnumerationEntry[]; cursor: string; page_number: number; end_of_directory: boolean; incomplete: boolean; consistency: EnumerationConsistency };
 
