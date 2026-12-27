@@ -2,58 +2,47 @@
 
 ## State
 
-Upstream is merged and the initial targeted tests pass. The development branch
-is **not published**: the pre-publication review found machine identifiers, and
-the push waits for the owner's decision. Nothing was pushed, and PR #3442 was
-not touched.
+Upstream is merged and the initial targeted tests pass. Phase R1a redacted
+machine identifiers and published both branches to the fork (see Publication).
+PR #3442 was not touched.
 
 | Item | Value |
 | --- | --- |
 | Original development branch | `feat/phase1-2-recursive-downloads` |
-| Original development SHA | `dd7371b6365a1f2bc742778eb18548a4642489ef` (unchanged) |
+| Original development SHA | `dd7371b6365a1f2bc742778eb18548a4642489ef` |
 | Integrated upstream SHA | `0f01b60068f0164775300fe0eab9132fc26888ef` |
-| Integration branch | `integrate/phase1-2-3b1-upstream` (local only) |
+| Integration branch | `integrate/phase1-2-3b1-upstream` |
 | Merge commit | `ed548d5cfd01ded7c7a8ed9f3d88b331b2f01d06` (two parents, no rebase) |
 
 Upstream `main` advanced to `2bdea0f17` during this phase: one commit,
 `.gitignore` only (#3529). It is not merged.
 
-## Backup
+## Publication (R1a, December 27)
 
-**There is no second copy of the fork's 22 commits yet.**
+The history from the first fork commit to this branch's tip was rewritten before
+it was pushed. Every commit ID in these documents is the published one. Authors,
+dates, parents and messages are the same apart from those IDs. Only files under
+`development/` and `PROJECT_STATUS.md` differ from the pre-rewrite commits, so
+code, test and benchmark results still apply. The benchmark binaries were built
+from the pre-rewrite form of `cded604ea`, which has the same source.
 
-### Pre-publication review
-
-Scope: every line added by the 22 commits in `8d732054e..dd7371b63`, including
-content that later commits changed, plus commit messages and metadata. Method:
-pattern scan and manual reading of the hits. No dedicated secret scanner was
-installed, so this is not a guarantee.
-
-| Check | Result |
+| Removed | Replacement |
 | --- | --- |
-| Private keys, GitHub or API tokens, JWTs, bearer headers | None found |
-| Grant tokens | One fixture string in a redaction unit test. Not a real token |
-| Pairing codes, node or relay identifiers in results | None found |
-| Email addresses, public IP addresses, MAC addresses | None found |
-| Binary files | None |
-| Licensing | No new dependencies. Three harness files carry Apache-2.0 SPDX headers |
-| `origin` | Points to `BananaOnGitHub/spacedrive`, which is public |
+| Machine hostname | `<host>` |
+| Absolute repository path | `<repo>`, or a relative link |
+| Parent directory of the repository | `<workspace>` |
+| Home directory, including the account name | `$HOME` |
 
-Found, and needing a decision:
+Hardware, OS, kernel, filesystem and benchmark data are unchanged. Throwaway
+test IDs, `/tmp` paths and commit time zones are also unchanged.
 
-- The machine's hostname, in `development/PHASE0_1_HANDOFF.md` and
-  `development/phase1_2_1_results.json`.
-- The local account name inside absolute home paths, in
-  `PHASE0_HANDOFF.md`, `PHASE1_1_HANDOFF.md`, `PHASE1_2_3_HANDOFF.md` and the
-  benchmark results.
-- CPU model, core count, RAM size, OS and kernel build in the benchmark results
-  and Phase 0.1 handoff.
+A pattern scan of every object reachable from the published branches, upstream
+history included, found no private keys, service tokens or JWTs. The matches for
+grant tokens and cloud keys are test fixtures and documentation examples. No
+dedicated secret scanner was installed, so this is not a guarantee.
 
-None of these is a credential. Publication cannot be undone.
-
-The 22 commits are authored as `Spacedrive Developer <dev@spacedrive.com>`,
-which is the configured Git identity here. PR #3442's commits are already
-public under it. The merge commit and this document's commit use it too.
+The 22 commits, the merge and the documentation commits are authored as
+`Spacedrive Developer <dev@spacedrive.com>`, the configured Git identity.
 
 ## Conflict resolutions
 

@@ -1,9 +1,9 @@
 # Project Status
 
-> Last updated: 2026-12-25
+> Last updated: 2026-12-27
 > Code baseline: `ed548d5cf` (upstream `0f01b6006` merged into `dd7371b63`)
 > Branch of record: upstream `main`. Fork work is on
-> `integrate/phase1-2-3b1-upstream` (local only, not yet reviewed)
+> `integrate/phase1-2-3b1-upstream` (published on the fork, not yet reviewed)
 > Purpose: short-term working context across development sessions while
 > `.tasks/` is frozen.
 
@@ -42,9 +42,10 @@ Phase 1.2.3b1-R1 upstream integration (December 25, branch
 is merged without rebasing. Local copies take upstream's shared landing rule;
 remote pulls keep an existing named file as their target. Targeted copy,
 resume, peer policy and wire suites pass on Linux. This is not the full
-regression run. `feat/phase1-2-recursive-downloads` stays at `dd7371b63` and
-is not yet published: the owner must accept or reject the machine identifiers
-in its history. Next gate: Phase 1.2.3b1-R2 (full validation, fork test lint,
+regression run. Phase R1a (December 27) redacted machine identifiers from the
+history of this branch and `feat/phase1-2-recursive-downloads` (`dd7371b63`)
+and published both to the fork. Commit IDs changed in that rewrite, and these
+documents cite the published ones. Next gate: Phase 1.2.3b1-R2 (full validation, fork test lint,
 stale two-node scripts). PR #3442 is unchanged and still conflicts. Handoff:
 `development/PHASE1_2_3B1_R1_HANDOFF.md`.
 
