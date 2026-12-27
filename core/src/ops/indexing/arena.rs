@@ -53,7 +53,7 @@ use super::{EntryId, NameCache, NameRegistry, NodeArena};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -65,6 +65,25 @@ static GENERATIONS: AtomicU64 = AtomicU64::new(1);
 
 fn next_generation() -> u64 {
 	GENERATIONS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Source of directory stamps (`FileNode::children_stamp`). One counter for
+/// every arena in the process, so a directory created where another was, in
+/// the same slot or at the same path, never takes over its stamp. Zero is
+/// skipped: it is what a node restored from a snapshot or moved by
+/// compaction carries, and both of those come with a new layout. The
+/// counter wraps after four billion changes; a stale order would need its
+/// exact stamp to come round again while it is still cached, under the
+/// same layout and path.
+static STAMPS: AtomicU32 = AtomicU32::new(1);
+
+fn next_stamp() -> u32 {
+	loop {
+		let stamp = STAMPS.fetch_add(1, Ordering::Relaxed);
+		if stamp != 0 {
+			return stamp;
+		}
+	}
 }
 
 /// What a listing sorts a child by, read straight from its node.
@@ -141,8 +160,10 @@ pub struct Arena {
 	/// an add, leaves the count identical while changing what must persist.
 	dirty: bool,
 	/// Changes with every mutation that can change what a directory holds,
-	/// how its children sort, or which slot an entry sits in. Listings key
-	/// the order they computed on it.
+	/// how its children sort, or which slot an entry sits in, anywhere in
+	/// the arena. Listings key their orders on the directory's own
+	/// `children_stamp` and the layout instead, so a change elsewhere in
+	/// the partition leaves them cached.
 	generation: u64,
 	/// Changes only when slots are renumbered (compaction) or the arena is
 	/// built. Slot numbers read under one value name the same entries, or a
@@ -240,6 +261,22 @@ impl Arena {
 	fn mark_dirty(&mut self) {
 		self.dirty = true;
 		self.generation = next_generation();
+	}
+
+	/// Move the stamp of the directory in `id`: something a listing of it
+	/// sorts on changed, so an order computed of it before is stale.
+	fn touch(&mut self, id: Option<EntryId>) {
+		if let Some(node) = id.and_then(|id| self.arena.get_mut(id)) {
+			node.children_stamp = next_stamp();
+		}
+	}
+
+	/// The stamp of the directory in `id`, as a listing keys a computed
+	/// order on it with the layout. Equal values under one layout mean no
+	/// direct child was added, removed, renamed or restatted, and no direct
+	/// child's byte rollup moved, in between. `None` for a vacant slot.
+	pub fn children_stamp(&self, id: EntryId) -> Option<u32> {
+		self.arena.get(id).map(|node| node.children_stamp)
 	}
 
 	/// The arena's state, as listings key a computed order on it. Equal
@@ -355,7 +392,8 @@ impl Arena {
 		// from somewhere, and the walk corrects it when it reaches the entry.
 		let meta = PackedMetadata::new(NodeState::Accessible, FileType::Directory, 0)
 			.with_hidden(super::metadata::is_hidden_path(path));
-		let node = FileNode::new(NameRef::new(name, parent_ref), meta);
+		let mut node = FileNode::new(NameRef::new(name, parent_ref), meta);
+		node.children_stamp = next_stamp();
 
 		let id = self.arena.insert(node)?;
 
@@ -363,6 +401,7 @@ impl Arena {
 		if let Some(parent_id) = parent_id {
 			if let Some(parent) = self.arena.get_mut(parent_id) {
 				parent.add_child(id);
+				parent.children_stamp = next_stamp();
 			}
 		}
 
@@ -433,19 +472,27 @@ impl Arena {
 				Rollup::file(metadata.size)
 			};
 
+			let meta = PackedMetadata::new(
+				NodeState::Accessible,
+				FileType::from(metadata.kind),
+				metadata.size,
+			)
+			.with_hidden(metadata.is_hidden)
+			.with_times(metadata.modified, metadata.created);
+			let mut restatted = false;
 			if let Some(node) = self.arena.get_mut(existing_id) {
-				node.meta = PackedMetadata::new(
-					NodeState::Accessible,
-					FileType::from(metadata.kind),
-					metadata.size,
-				)
-				.with_hidden(metadata.is_hidden)
-				.with_times(metadata.modified, metadata.created);
+				restatted = node.meta != meta;
+				node.meta = meta;
 				node.subtree_bytes = current.bytes;
 				node.file_count = current.files;
 			}
 
 			let parent = self.arena.get(existing_id).and_then(|node| node.parent());
+			// The entry's stat is what its directory's listing sorts on; a
+			// re-walk that finds it unchanged leaves the order cached.
+			if restatted || previous != current {
+				self.touch(parent);
+			}
 			self.bump_ancestors(parent, RollupDelta::between(previous, current));
 
 			self.mark_dirty();
@@ -497,7 +544,8 @@ impl Arena {
 		let parent_ref = parent_id
 			.map(MaybeEntryId::some)
 			.unwrap_or(MaybeEntryId::NONE);
-		let node = FileNode::new(NameRef::new(name, parent_ref), meta);
+		let mut node = FileNode::new(NameRef::new(name, parent_ref), meta);
+		node.children_stamp = next_stamp();
 
 		let id = self.arena.insert(node)?;
 
@@ -505,6 +553,7 @@ impl Arena {
 		if let Some(parent_id) = parent_id {
 			if let Some(parent) = self.arena.get_mut(parent_id) {
 				parent.add_child(id);
+				parent.children_stamp = next_stamp();
 			}
 		}
 
@@ -715,11 +764,7 @@ impl Arena {
 			} else {
 				node.meta.size()
 			},
-			modified_secs: node
-				.meta
-				.mtime_as_system_time()
-				.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-				.map(|since| since.as_secs() as u32),
+			modified_secs: node.meta.modified_secs(),
 			uuid: self.entry_uuids.get(&id).copied(),
 		})
 	}
@@ -940,6 +985,7 @@ impl Arena {
 		}
 
 		if cleared > 0 {
+			self.touch(Some(dir_id));
 			self.mark_dirty();
 			self.compact_if_inflated();
 			tracing::debug!(
@@ -1037,6 +1083,7 @@ impl Arena {
 				.unwrap_or(MaybeEntryId::NONE);
 			let mut moved = FileNode::new(NameRef::new(node.name(), parent), node.meta);
 			moved.children = node.children.iter().copied().filter_map(renumber).collect();
+			moved.children_stamp = node.children_stamp;
 			moved.subtree_bytes = node.subtree_bytes;
 			moved.file_count = node.file_count;
 			fresh.insert(moved)?;
@@ -1132,17 +1179,29 @@ impl Arena {
 
 	/// Adjust every ancestor's subtree rollups by `delta`, starting at `start`
 	/// and following parent links to the root.
+	///
+	/// A directory's rollup is what its parent's listing sorts it by, so
+	/// when the bytes move, every directory above `start` has a direct
+	/// child whose size changed and its stamp moves. `start` itself is the
+	/// caller's to stamp: its rollup moved because one of its own children
+	/// changed, and the caller knows how.
 	fn bump_ancestors(&mut self, start: Option<EntryId>, delta: RollupDelta) {
 		if delta.is_zero() {
 			return;
 		}
+		let resorts = delta.bytes != 0;
 		let mut cur = start;
+		let mut child_resized = false;
 		while let Some(id) = cur {
 			let Some(node) = self.arena.get_mut(id) else {
 				break;
 			};
+			if child_resized {
+				node.children_stamp = next_stamp();
+			}
 			node.subtree_bytes = delta.apply_bytes(node.subtree_bytes);
 			node.file_count = delta.apply_files(node.file_count);
+			child_resized = resorts;
 			cur = node.parent();
 		}
 	}
@@ -1220,6 +1279,9 @@ impl Arena {
 			node.subtree_bytes = totals.bytes;
 			node.file_count = totals.files;
 		}
+		if previous.bytes != totals.bytes {
+			self.touch(parent);
+		}
 		self.bump_ancestors(parent, RollupDelta::between(previous, totals));
 
 		self.stubs.insert(id, totals);
@@ -1246,6 +1308,9 @@ impl Arena {
 		if let Some(node) = self.arena.get_mut(id) {
 			node.subtree_bytes = 0;
 			node.file_count = 0;
+		}
+		if totals.bytes != 0 {
+			self.touch(parent);
 		}
 		self.bump_ancestors(parent, totals.removed());
 	}
@@ -1311,7 +1376,8 @@ impl Arena {
 	}
 
 	/// Most recently modified files, newest first, capped at `limit`.
-	/// Directories and entries without a stored mtime are skipped.
+	/// Directories and entries without a time to show (no stored mtime, or
+	/// one before 1970) are skipped.
 	pub fn recent_files(&self, limit: usize) -> Vec<(PathBuf, EntryMetadata)> {
 		let mut candidates: Vec<(std::time::SystemTime, &PathBuf)> = self
 			.path_index
@@ -1415,6 +1481,7 @@ impl Arena {
 		if let Some(parent_id) = parent {
 			if let Some(parent_node) = self.arena.get_mut(parent_id) {
 				parent_node.remove_child(id);
+				parent_node.children_stamp = next_stamp();
 			}
 		}
 
@@ -1455,6 +1522,7 @@ impl Arena {
 		};
 		if let Some(parent_node) = old_parent.and_then(|parent| self.arena.get_mut(parent)) {
 			parent_node.remove_child(id);
+			parent_node.children_stamp = next_stamp();
 		}
 		self.bump_ancestors(old_parent, rollup.removed());
 		if let Some(name) = from.file_name().and_then(|name| name.to_str()) {
@@ -1475,6 +1543,7 @@ impl Arena {
 			self.unsummarise(parent_id);
 			if let Some(parent_node) = self.arena.get_mut(parent_id) {
 				parent_node.add_child(id);
+				parent_node.children_stamp = next_stamp();
 			}
 		}
 
@@ -1503,6 +1572,9 @@ impl Arena {
 					.with_times(to.modified, to.created);
 			node.subtree_bytes = rollup.bytes;
 			node.file_count = rollup.files;
+			// Its children now sit under other paths; an order of the old
+			// path is not this directory's any more.
+			node.children_stamp = next_stamp();
 		}
 		self.bump_ancestors(new_parent, rollup.added());
 
@@ -1549,6 +1621,9 @@ impl Arena {
 	pub fn remove_directory_tree(&mut self, path: &Path) -> usize {
 		// First, get the entry ID for the root directory to remove from parent
 		let root_id = self.path_index.get(path).copied();
+		let root_parent = root_id
+			.and_then(|id| self.arena.get(id))
+			.and_then(|node| node.parent());
 
 		if let Some(node) = root_id.and_then(|id| self.arena.get(id)) {
 			let (removed, parent) = (Rollup::of(node), node.parent());
@@ -1564,6 +1639,7 @@ impl Arena {
 			}
 		}
 		if count > 0 {
+			self.touch(root_parent);
 			self.mark_dirty();
 		}
 
@@ -1974,6 +2050,91 @@ mod rollup_tests {
 		assert_eq!(index.subtree_size(&file), Some(400));
 		assert_eq!(index.subtree_size(&root), Some(400));
 		assert_eq!(index.total_file_bytes(), 400);
+	}
+
+	/// A file dated before 1970 ranks oldest among dated files, but every
+	/// path that shows a time reads it as no time, never as 1970-01-01.
+	#[test]
+	fn a_file_before_1970_ranks_oldest_and_shows_no_time() {
+		use std::time::{Duration, UNIX_EPOCH};
+
+		let mut index = Arena::new().unwrap();
+		let root = PathBuf::from("/vol");
+		let old = root.join("old.txt");
+		let early = root.join("early.txt");
+		let newer = root.join("newer.txt");
+		let undated = root.join("undated.txt");
+
+		// One year before the epoch: every platform's `SystemTime` holds it
+		// (Windows' starts in 1601).
+		let before = UNIX_EPOCH - Duration::from_secs(86_400 * 365);
+		let at = |secs: u64| Some(UNIX_EPOCH + Duration::from_secs(secs));
+		for (path, time) in [
+			(&old, Some(before)),
+			(&early, at(2)),
+			(&newer, at(1_700_000_000)),
+			(&undated, None),
+		] {
+			let metadata = EntryMetadata {
+				modified: time,
+				created: time,
+				..meta(path, EntryKind::File, 10)
+			};
+			index
+				.add_entry(path.clone(), Uuid::now_v7(), metadata)
+				.unwrap();
+		}
+
+		// Shown: no time, as for an undated file.
+		for metadata in [
+			index.get_entry_ref(&old).unwrap(),
+			index.get_entry(&old).unwrap(),
+			index.entries().remove(&old).unwrap(),
+		] {
+			assert_eq!(metadata.modified, None);
+			assert_eq!(metadata.created, None);
+		}
+		let early_shown = index.get_entry_ref(&early).unwrap();
+		assert_eq!(early_shown.modified, at(2));
+		assert_eq!(early_shown.created, at(2));
+		let (_, ids) = index.child_ids(&root).unwrap();
+		let entry = ids
+			.iter()
+			.filter_map(|&id| index.entry_at(id))
+			.find(|held| held.path == old)
+			.unwrap();
+		assert_eq!(entry.metadata.modified, None);
+		let known = index.known_children(&root).unwrap();
+		let known_old = known.iter().find(|child| child.path == old).unwrap();
+		assert_eq!(known_old.modified, None);
+
+		// Ranked: oldest of the dated files, apart from the undated one.
+		let rank = |path: &PathBuf| {
+			ids.iter()
+				.filter_map(|&id| index.child_facts(id))
+				.find(|facts| root.join(facts.name) == *path)
+				.unwrap()
+				.modified_secs
+		};
+		assert_eq!(rank(&undated), None);
+		assert!(rank(&old).is_some());
+		assert!(rank(&old) < rank(&early));
+		assert!(rank(&early) < rank(&newer));
+
+		// Recents: dated files newest first; the pre-1970 file has no time
+		// to show, so it is left out like the undated one.
+		let recent = index.recent_files(10);
+		let paths: Vec<&PathBuf> = recent.iter().map(|(path, _)| path).collect();
+		assert_eq!(paths, [&newer, &early]);
+		for (_, metadata) in &recent {
+			let secs = metadata
+				.modified
+				.unwrap()
+				.duration_since(UNIX_EPOCH)
+				.unwrap()
+				.as_secs();
+			assert!(secs > 1, "a recent file shows a made-up 1970 time");
+		}
 	}
 
 	#[test]
@@ -2604,5 +2765,129 @@ mod rollup_tests {
 		index.recompute_rollups();
 		assert_eq!(index.subtree_size(&root), incremental);
 		assert_eq!(index.total_file_bytes(), (1..=20).sum::<u64>());
+	}
+
+	fn stamp_of(index: &Arena, path: &Path) -> u32 {
+		let id = index.path_index[path];
+		index.children_stamp(id).expect("live")
+	}
+
+	fn add(index: &mut Arena, path: &Path, size: u64) {
+		index
+			.add_entry(
+				path.to_path_buf(),
+				Uuid::now_v7(),
+				meta(path, EntryKind::File, size),
+			)
+			.unwrap();
+	}
+
+	/// A change in a sibling directory, or in another arena, leaves a
+	/// directory's stamp alone, and so does a change below a direct child
+	/// that does not move that child's size. The arena's generation still
+	/// moves for all of them.
+	#[test]
+	fn changes_elsewhere_leave_a_directorys_stamp() {
+		let mut index = Arena::new().unwrap();
+		let mut other = Arena::new().unwrap();
+		let root = PathBuf::from("/vol");
+		let dir = root.join("dir");
+		let sibling = root.join("sibling");
+		let sub = dir.join("sub");
+		let deep = sub.join("deep.bin");
+		add(&mut index, &dir.join("one.bin"), 10);
+		add(&mut index, &deep, 5);
+		add(&mut index, &sibling.join("s.bin"), 1);
+		add(&mut other, &PathBuf::from("/elsewhere/x.bin"), 1);
+
+		let stamp = stamp_of(&index, &dir);
+		let generation = index.generation();
+
+		// Every kind of change, in the sibling tree.
+		add(&mut index, &sibling.join("new.bin"), 3);
+		add(&mut index, &sibling.join("new.bin"), 30);
+		index.rename(
+			&sibling.join("new.bin"),
+			meta(&sibling.join("renamed.bin"), EntryKind::File, 30),
+			Uuid::now_v7(),
+		);
+		index.remove_entry(&sibling.join("s.bin"));
+		add(&mut index, &sibling.join("nested/deeper/z.bin"), 9);
+		index.remove_directory_tree(&sibling.join("nested"));
+		// In another partition.
+		add(&mut other, &PathBuf::from("/elsewhere/y.bin"), 4);
+		other.remove_entry(Path::new("/elsewhere/x.bin"));
+		// Below a direct child, without moving its size: a restat of the
+		// same size, and an empty file.
+		let mut touched = meta(&deep, EntryKind::File, 5);
+		touched.modified = Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000));
+		index
+			.add_entry(deep.clone(), Uuid::now_v7(), touched)
+			.unwrap();
+		add(&mut index, &sub.join("empty.bin"), 0);
+
+		assert_ne!(index.generation(), generation, "the generation still moves");
+		assert_eq!(stamp_of(&index, &dir), stamp);
+	}
+
+	/// Each change to a direct child moves its directory's stamp: an add,
+	/// a remove, a rename within, into and out of it, a restat, and a size
+	/// change below a direct child directory, which is that child's size.
+	#[test]
+	fn a_direct_childs_change_moves_the_stamp() {
+		let mut index = Arena::new().unwrap();
+		let root = PathBuf::from("/vol");
+		let dir = root.join("dir");
+		let elsewhere = root.join("elsewhere");
+		let one = dir.join("one.bin");
+		add(&mut index, &one, 10);
+		add(&mut index, &dir.join("sub/deep.bin"), 5);
+		add(&mut index, &elsewhere.join("away.bin"), 2);
+
+		let moved = |index: &mut Arena, what: &str, change: &dyn Fn(&mut Arena)| {
+			let before = stamp_of(index, &dir);
+			change(index);
+			assert_ne!(stamp_of(index, &dir), before, "{what}");
+		};
+
+		moved(&mut index, "add", &|index| {
+			add(index, &dir.join("two.bin"), 1)
+		});
+		moved(&mut index, "restat", &|index| {
+			let mut later = meta(&one, EntryKind::File, 10);
+			later.modified = Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(5));
+			index.add_entry(one.clone(), Uuid::now_v7(), later).unwrap();
+		});
+		moved(&mut index, "resize", &|index| add(index, &one, 11));
+		moved(&mut index, "rename within", &|index| {
+			index.rename(
+				&dir.join("two.bin"),
+				meta(&dir.join("three.bin"), EntryKind::File, 1),
+				Uuid::now_v7(),
+			);
+		});
+		moved(&mut index, "rename out", &|index| {
+			index.rename(
+				&dir.join("three.bin"),
+				meta(&elsewhere.join("three.bin"), EntryKind::File, 1),
+				Uuid::now_v7(),
+			);
+		});
+		moved(&mut index, "rename in", &|index| {
+			index.rename(
+				&elsewhere.join("away.bin"),
+				meta(&dir.join("away.bin"), EntryKind::File, 2),
+				Uuid::now_v7(),
+			);
+		});
+		moved(&mut index, "child directory's rollup", &|index| {
+			add(index, &dir.join("sub/more.bin"), 7)
+		});
+		moved(&mut index, "remove", &|index| {
+			assert!(index.remove_entry(&dir.join("away.bin")));
+		});
+		moved(&mut index, "remove a child directory", &|index| {
+			assert!(index.remove_directory_tree(&dir.join("sub")) > 0);
+		});
 	}
 }

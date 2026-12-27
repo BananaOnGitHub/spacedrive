@@ -1,19 +1,42 @@
 #!/usr/bin/env python3
-"""COR-1 bench client: measures files.directory_listing and thumbs.request
-against an isolated sd-daemon over the RPC TCP port. Not shipped.
+"""COR-2 paging bench client: measures files.directory_listing (first page,
+cursor and offset paging, full listing, first page after a folder change) and
+thumbs.request against an isolated sd-daemon over the RPC TCP port. Not shipped.
+
+macOS only: it samples memory with `footprint` and reads the CPU and memory
+size with `sysctl machdep`/`hw.memsize`. On any other OS it exits at startup.
 
 Usage: bench.py run --daemon target/release/sd-daemon [--sizes 100000,1000000]
+       bench.py rebuild --daemon target/release/sd-daemon
 The script generates the folders, starts a daemon on a private instance and
-data dir, runs every measurement, prints a JSON report, then deletes it all.
+data dir (a fresh temp dir, never the default data dir), runs every
+measurement, prints a JSON report, then deletes it all. It refuses to start if
+the instance's RPC port is already taken, so it cannot reach a running daemon.
 """
 import argparse, json, os, resource, shutil, socket, statistics, subprocess
 import sys, tempfile, threading, time, uuid
+
+CONNECT_TIMEOUT = 10
 
 INSTANCE = "cor1bench"
 
 
 def port_for(instance):
     return 6970 + (sum(instance.encode()) % 1000)
+
+
+def preflight(args):
+    """Fail early off macOS, or if something already listens on our port."""
+    if sys.platform != "darwin":
+        sys.exit(f"bench.py is macOS-only (needs `footprint` and `sysctl machdep`); "
+                 f"this is {sys.platform}.")
+    port = port_for(INSTANCE)
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    except OSError:
+        return
+    sys.exit(f"port {port} (instance {INSTANCE}) is already in use; refusing to "
+             f"start so the bench cannot touch another daemon.")
 
 
 class Rpc:
@@ -24,7 +47,7 @@ class Rpc:
         """One request on a fresh connection. Returns (response, raw_bytes,
         t_send_to_last_byte, t_parse)."""
         secret = open(self.secret_path).read().strip()
-        s = socket.create_connection(("127.0.0.1", self.port))
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=CONNECT_TIMEOUT)
         s.settimeout(timeout)
         s.sendall((json.dumps({"auth": secret}) + "\n").encode())
         t0 = time.perf_counter()
@@ -345,8 +368,12 @@ def start_daemon(args, root):
 
 
 def stats(xs):
-    return {"n": len(xs), "p50_ms": statistics.median(xs) * 1000,
-            "p95_ms": p95(xs) * 1000, "max_ms": max(xs) * 1000}
+    xs_sorted = sorted(xs)
+    return {"n": len(xs), "mean_ms": statistics.fmean(xs) * 1000,
+            "p50_ms": statistics.median(xs) * 1000, "p95_ms": p95(xs) * 1000,
+            "p99_ms": xs_sorted[min(len(xs) - 1, int(round(0.99 * (len(xs) - 1))))] * 1000,
+            "max_ms": max(xs) * 1000, "over_100ms": sum(1 for x in xs if x > 0.1),
+            "sum_s": sum(xs)}
 
 
 def rebuild(args):
@@ -442,6 +469,129 @@ def rebuild(args):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def sibling(args):
+    return _sibling(args)
+
+
+def _sibling(args):
+    """SD-80: cursor pages of a large folder while an indexing walk writes a
+    sibling folder into the same partition: the browse walk opening the
+    sibling makes. Before per-directory invalidation every write in the
+    partition dropped the folder's cached order, so a page rebuilt it; after,
+    the pages stay page-sized. Only full pages of the settled folder are
+    timed. Also records the folder's cold open, measured as `run` measures
+    it. (Tracking the sibling as a source is not used: it rebinds the browse
+    partition and the folder lists empty meanwhile, on main as well.)"""
+    root = tempfile.mkdtemp(prefix="sd80-")
+    report = {"sizes": {}}
+    daemon = None
+    try:
+        sizes = [int(x) for x in args.sizes.split(",")]
+        for n in sizes:
+            gen_dir(os.path.join(root, f"dir{n}"), n)
+        t = time.perf_counter()
+        sib = os.path.join(root, "sibling")
+        gen_dir(sib, args.sibling_files)
+        print(f"generated sibling in {time.perf_counter()-t:.1f}s", file=sys.stderr)
+        daemon, rpc, lib = start_daemon(args, root)
+        for n in sizes:
+            path = os.path.join(root, f"dir{n}")
+            res = {}
+            t_first, polls, _ = first_names(rpc, lib, path, 50)
+            res["cold_first_names_s"] = t_first
+            res["cold_polls"] = polls
+            while listing_files(rpc.call(listing_req(lib, path, 1))[0])["total_count"] < n:
+                time.sleep(0.25)
+            time.sleep(args.settle)
+            # Warm the order and time quiet pages, for comparison.
+            first = listing_files(rpc.call(listing_req(lib, path, args.page))[0])
+            quiet, after = [], first["next"]
+            for _ in range(args.pages):
+                resp, _, wall, _, _ = rpc.call(listing_req(lib, path, args.page, after=after))
+                quiet.append(wall)
+                after = listing_files(resp)["next"]
+            res["quiet_cursor_pages"] = stats(quiet)
+            # Open the sibling once, which dispatches its browse walk, then
+            # page the folder by cursor while the walk writes the partition.
+            opened = listing_files(rpc.call(listing_req(lib, sib, 1))[0])
+            res["sibling_count_at_open"] = opened["total_count"] if opened else None
+            during, walking, t0 = [], [], time.perf_counter()
+            after = first["next"]
+            short, done_at = 0, None
+            while time.perf_counter() - t0 < args.window:
+                resp, _, wall, _, _ = rpc.call(listing_req(lib, path, args.page, after=after))
+                out = listing_files(resp)
+                if out is None:
+                    raise RuntimeError(f"listing error: {str(resp)[:300]}")
+                # Only a full page of the settled folder counts as a page.
+                if out["total_count"] != first["total_count"] or len(out["files"]) != args.page:
+                    short += 1
+                    after = first["next"]
+                    if short > 1000:
+                        raise RuntimeError(f"pages came back short: {str(out)[:300]}")
+                    continue
+                during.append(wall)
+                after = out.get("next") or first["next"]
+                if len(during) % 50 == 0:
+                    # The walk is done once the sibling lists every file.
+                    o = listing_files(rpc.call(listing_req(lib, sib, 1))[0])
+                    seen = o["total_count"] if o else 0
+                    walking.append((round(time.perf_counter() - t0, 2), seen))
+                    if seen >= args.sibling_files:
+                        done_at = time.perf_counter() - t0
+                        break
+            res["pages_during_sibling_walk"] = stats(during)
+            res["pages_during_sibling_walk_samples_ms"] = [round(w * 1000, 1) for w in during[:400]]
+            res["short_pages_skipped"] = short
+            res["sibling_walk_done_s"] = done_at
+            res["sibling_walk_progress"] = walking[:: max(1, len(walking) // 20)]
+            res["sibling_files"] = args.sibling_files
+            # Watcher churn: files created and removed in the sibling folder,
+            # each one an arena write in the folder's partition.
+            stop, made = threading.Event(), []
+
+            def churn():
+                k = 0
+                while not stop.is_set():
+                    f = os.path.join(sib, f"zz_churn_{k}.txt")
+                    open(f, "wb").close(); made.append(f); k += 1
+                    if k % 3 == 0:
+                        os.remove(made.pop(0))
+                    time.sleep(args.churn_every)
+            th = threading.Thread(target=churn); th.start()
+            time.sleep(2)  # let the watcher start delivering
+            churned, after, t1 = [], first["next"], time.perf_counter()
+            try:
+                while time.perf_counter() - t1 < args.churn_window:
+                    resp, _, wall, _, _ = rpc.call(listing_req(lib, path, args.page, after=after))
+                    out = listing_files(resp)
+                    if out is None or out["total_count"] != first["total_count"] or len(out["files"]) != args.page:
+                        after = first["next"]
+                        continue
+                    churned.append(wall)
+                    after = out.get("next") or first["next"]
+            finally:
+                stop.set(); th.join()
+            res["pages_during_sibling_churn"] = stats(churned) if churned else None
+            res["churn_files_made"] = len(made)
+            o = listing_files(rpc.call(listing_req(lib, sib, 1))[0])
+            res["sibling_count_after_churn"] = o["total_count"] if o else None
+            report["sizes"][n] = res
+        print(json.dumps(report, indent=2))
+    finally:
+        if daemon:
+            daemon.terminate()
+            try:
+                daemon.wait(20)
+            except Exception:
+                daemon.kill()
+        try:
+            print(open(os.path.join(root, "daemon.out")).read()[-2000:], file=sys.stderr)
+        except OSError:
+            pass
+        shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -454,5 +604,16 @@ if __name__ == "__main__":
     rb.add_argument("--sizes", default="100000,1000000")
     rb.add_argument("--iters", type=int, default=20)
     rb.add_argument("--settle", type=float, default=30)
+    sb = sub.add_parser("sibling", help="cursor pages while a sibling tree is indexed")
+    sb.add_argument("--daemon", required=True)
+    sb.add_argument("--sizes", default="1000000")
+    sb.add_argument("--sibling-files", type=int, default=500000)
+    sb.add_argument("--page", type=int, default=200)
+    sb.add_argument("--pages", type=int, default=50)
+    sb.add_argument("--window", type=float, default=180, help="most seconds of paging during the walk")
+    sb.add_argument("--settle", type=float, default=10)
+    sb.add_argument("--churn-window", type=float, default=30, help="seconds of paging during watcher churn")
+    sb.add_argument("--churn-every", type=float, default=0.05, help="seconds between churn writes")
     a = ap.parse_args()
-    rebuild(a) if a.cmd == "rebuild" else run(a)
+    preflight(a)
+    {"rebuild": rebuild, "sibling": sibling, "run": run}[a.cmd](a)
