@@ -1,9 +1,10 @@
 # Project Status
 
 > Last updated: 2026-12-27
-> Code baseline: `ed548d5cf` (upstream `0f01b6006` merged into `dd7371b63`)
-> Branch of record: upstream `main`. Fork work is on
-> `integrate/phase1-2-3b1-upstream` (published on the fork, not yet reviewed)
+> Code baseline: `63eb9fb2e` (upstream `4c2d8349c` merged into `9c8526ea8`)
+> Branch of record: upstream `main` (`4c2d8349c`, mirrored on `origin/main`).
+> Fork work is on `publish/integrate/phase1-2-3b1-upstream` (published on
+> `origin/integrate/phase1-2-3b1-upstream`, not yet reviewed)
 > Purpose: short-term working context across development sessions while
 > `.tasks/` is frozen.
 
@@ -36,6 +37,20 @@ no longer in the checkout. See the register row before restarting that work.
 Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
+
+Phase 1.2.3b1-R2.0 upstream sync and branch audit (December 27, branch
+`publish/integrate/phase1-2-3b1-upstream`, merge `63eb9fb2e`). Fast-forwarded
+fork `main` (`origin/main`) to pinned upstream `4c2d8349c` with zero unique
+fork commits. Merged `4c2d8349c` into the sanitized published branch
+`9c8526ea8` (`origin/integrate/phase1-2-3b1-upstream`) with `--no-ff`, zero
+conflicts, and no wire/security overlaps. `cargo fmt`, `--all-targets` check
+on 8 affected crates, `sd-pvcache` (17 unit, 18 integration), byte-identical
+generated TS types (154 ops, 128 queries), 484 filtered `sd-core --lib` tests,
+and 11 focused integration suites pass on Linux (two sandbox FS errors passed
+on rerun outside the sandbox). No branches deleted; PR #3442 unchanged. Next
+gate: Phase 1.2.3b1-R2.1 (full regression suites, Clippy cleanup, `xtask`
+registration, two-node scripts). Handoff:
+`development/PHASE1_2_3B1_R2_0_HANDOFF.md`.
 
 Phase 1.2.3b1-R1 upstream integration (December 25, branch
 `integrate/phase1-2-3b1-upstream`, merge `ed548d5cf`). Upstream `0f01b6006`
