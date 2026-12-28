@@ -13,6 +13,12 @@ binaries passed with `--daemon-bin` and `--cli-bin`; use release builds for
 representative numbers. Legacy comparisons need binaries from a commit before
 `spacedrive/download/1` was added (for example 8d732054e); pass them with
 `--legacy-daemon-bin` and `--legacy-cli-bin`.
+
+Replica sync and tokenless downloads need `legacy_trusted`, so after pairing
+each node opts the other in. Daemons use a local relay:
+
+    cargo build --release -p sd-core --example local_relay
+    python3 development/transfer_benchmark.py --relay-bin target/release/examples/local_relay
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
@@ -32,11 +39,12 @@ import sqlite3
 import statistics
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import two_node_common as common
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DAEMON_BIN = ROOT / "target/release/sd-daemon"
@@ -279,7 +287,7 @@ def cli_json(
     rc, out, err = run_cli(cli_bin, base_dir, instance, args, "json", timeout)
     if rc != 0:
         raise RuntimeError(
-            f"sd-cli ({instance}) {' '.join(args)} failed (rc={rc}):\n"
+            f"sd-cli ({instance}) {common.describe(args)} failed (rc={rc}):\n"
             f"stdout={out}\nstderr={err}"
         )
     return json.loads(out) if out else None
@@ -545,10 +553,11 @@ class Benchmark:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.started_at = dt.datetime.now(dt.timezone.utc)
+        # Fixtures, one set of outputs and its staging files, plus daemon state.
         self.work_root = (
             args.work_dir
             if args.work_dir
-            else Path(tempfile.mkdtemp(prefix="sd-transfer-bench-", dir=args.tmp_root))
+            else common.make_workspace(args.tmp_root, "sd-transfer-bench-", 6144)
         )
         if args.work_dir:
             self.work_root.mkdir(parents=True, exist_ok=True)
@@ -578,6 +587,13 @@ class Benchmark:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
+
+    def cleanup(self) -> None:
+        self._kill_live_nodes()
+        if not self.args.keep_tmp and self.auto_work_root:
+            shutil.rmtree(self.work_root, ignore_errors=True)
+        else:
+            print(f"workspace kept: {self.work_root}")
 
     # -- fixtures ---------------------------------------------------------
 
@@ -652,7 +668,7 @@ class Benchmark:
             env["SD_IO_TRACE"] = str(node.trace_path)
         node.log_path.parent.mkdir(parents=True, exist_ok=True)
         log_handle = node.log_path.open("ab")
-        proc = subprocess.Popen(
+        proc = common.spawn(
             [
                 str(node.daemon_bin),
                 "--data-dir",
@@ -663,7 +679,6 @@ class Benchmark:
             ],
             stdout=log_handle,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
             env=env,
         )
         log_handle.close()
@@ -791,6 +806,14 @@ class Benchmark:
         self.wait_peer_connected(
             Pair(pair_name, {"sender": node_a, "receiver": node_b}, {}, Path(), 0), "receiver"
         )
+        for node in (node_a, node_b):
+            call = functools.partial(self._cli_json_node, node)
+            is_legacy = node.daemon_bin == self.args.legacy_daemon_bin
+            if is_legacy and "dataAccessMode" not in common.paired_peer(call):
+                print(f"{node.instance} predates peer data access modes; nothing to opt in")
+                continue
+            common.trust_peer(call)
+            print(f"{node.instance} opted its peer from grant_only into legacy_trusted")
 
         self._cli_json_node(
             node_a,
@@ -807,9 +830,7 @@ class Benchmark:
             sync_peers=True,
         )
 
-        jobs_db = self.find_jobs_db(
-            node_b.base_dir, node_b.instance, lib_b_id, f"BenchB{suffix}"
-        )
+        jobs_db = common.find_jobs_db(node_b.base_dir, node_b.instance, lib_b_id)
         pair = Pair(
             name=pair_name,
             nodes={"sender": node_a, "receiver": node_b},
@@ -828,26 +849,8 @@ class Benchmark:
             node.cli_bin, node.base_dir, node.instance, args, "human", timeout
         )
         if rc != 0:
-            raise RuntimeError(f"sd-cli {args} failed: {out}\n{err}")
+            raise RuntimeError(f"sd-cli {common.describe(args)} failed: {out}\n{err}")
         return out
-
-    def find_jobs_db(
-        self, base_dir: Path, instance: str, library_id: str, library_name: str = ""
-    ) -> Path:
-        instance_dir = base_dir / "instances" / instance
-        candidates = list(instance_dir.rglob("jobs.db"))
-        if not candidates:
-            candidates = list(base_dir.rglob("jobs.db"))
-        for path in candidates:
-            if library_id in str(path):
-                return path
-        if library_name:
-            for path in candidates:
-                if library_name in str(path):
-                    return path
-        if not candidates:
-            raise RuntimeError(f"no jobs.db under {base_dir}")
-        return candidates[0]
 
     def wait_catalog(
         self,
@@ -1760,7 +1763,8 @@ class Benchmark:
             "summary": self.summarise(),
         }
         self.args.output_json.parent.mkdir(parents=True, exist_ok=True)
-        self.args.output_json.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        self.args.output_json.write_text(common.redact(text, self.work_root))
 
     # -- aggregation ------------------------------------------------------
 
@@ -1975,7 +1979,6 @@ class Benchmark:
 
         self.env = {
             "generated_at": self.started_at.isoformat(),
-            "hostname": socket.gethostname(),
             "platform": platform.platform(),
             "kernel": platform.release(),
             "distro": read("/etc/os-release"),
@@ -2010,7 +2013,10 @@ class Benchmark:
     # -- orchestration ----------------------------------------------------
 
     def run(self) -> int:
+        # Before isolating HOME, which rustc and cargo need to find their toolchain.
         self.collect_environment()
+        common.isolate_environment(self.work_root)
+        self.env["relay"] = common.start_relay(self.args.relay_bin, self.args.public_relay)
         self.make_fixtures()
         self.compile_trace_shim()
         current_has_legacy = bool(self.args.legacy_daemon_bin and self.args.legacy_cli_bin)
@@ -2066,12 +2072,9 @@ class Benchmark:
         print()
         print(self.summary_markdown())
         if self.args.summary_md:
-            self.args.summary_md.write_text(self.summary_markdown() + "\n")
+            summary = self.summary_markdown() + "\n"
+            self.args.summary_md.write_text(common.redact(summary, self.work_root))
         print(f"\nresults: {self.args.output_json}")
-        if not self.args.keep_tmp and self.auto_work_root:
-            shutil.rmtree(self.work_root, ignore_errors=True)
-        else:
-            print(f"workspace kept: {self.work_root}")
         return int(not self.samples or any(
             sample.get("status") != "completed"
             or not sample.get("verification", {}).get("ok", False)
@@ -2109,8 +2112,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default="",
         help="comma list of scenario-name substrings to run",
     )
-    parser.add_argument("--tmp-root", type=Path, default=Path("/tmp/opencode"))
-    parser.add_argument("--keep-tmp", action="store_true")
+    common.add_arguments(parser)
     parser.add_argument("--keep-outputs", action="store_true")
     parser.add_argument("--reuse-fixtures", action="store_true")
     parser.add_argument("--no-io-trace", action="store_true")
@@ -2121,14 +2123,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         path = getattr(args, name)
         if not path.exists():
             parser.error(f"{name} does not exist: {path}")
-    args.tmp_root.mkdir(parents=True, exist_ok=True)
     return args
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     bench = Benchmark(args)
-    return bench.run()
+    try:
+        return bench.run()
+    finally:
+        bench.cleanup()
 
 
 if __name__ == "__main__":

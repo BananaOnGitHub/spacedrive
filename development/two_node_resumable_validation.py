@@ -7,6 +7,14 @@ directories, pairs them, replicates a tracked source, interrupts a >= 128 MiB
 download with SIGKILL after durable checkpoint persistence, restarts the
 receiver, verifies nonzero-offset continuation and exact file output, and
 repeats with explicit cancellation.
+
+The download is a legacy, tokenless pull, so after pairing each node opts the
+other into `legacy_trusted`: the owner to serve it, the receiver to replicate
+the catalog and pull. Both start as `grant_only`.
+
+    cargo build --locked -p sd-cli -p sd-core --bin sd-cli --bin sd-daemon
+    cargo build --locked -p sd-core --example local_relay
+    python3 development/two_node_resumable_validation.py
 """
 
 from __future__ import annotations
@@ -18,11 +26,13 @@ import os
 import re
 import signal
 import sqlite3
+import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
+
+import two_node_common as common
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DAEMON_BIN = ROOT / "target/debug/sd-daemon"
@@ -99,7 +109,7 @@ def cli_json(
     rc, out, err = run_cli(cli_bin, base_dir, instance, args, fmt="json", timeout=timeout)
     if rc != 0:
         raise RuntimeError(
-            f"sd-cli ({instance}) {' '.join(args)} failed (rc={rc}):\nstdout={out}\nstderr={err}"
+            f"sd-cli ({instance}) {common.describe(args)} failed (rc={rc}):\nstdout={out}\nstderr={err}"
         )
     return json.loads(out) if out else None
 
@@ -113,7 +123,7 @@ def start_daemon(
 ) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_f = log_path.open("ab")
-    proc = subprocess.Popen(
+    proc = common.spawn(
         [
             str(daemon_bin),
             "--data-dir",
@@ -124,7 +134,6 @@ def start_daemon(
         ],
         stdout=log_f,
         stderr=subprocess.STDOUT,
-        start_new_session=True,
     )
     log_f.close()
 
@@ -155,22 +164,7 @@ def stop_daemon(cli_bin: Path, base_dir: Path, instance: str, proc: subprocess.P
     try:
         proc.wait(timeout=10.0)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait(timeout=5.0)
-
-
-def find_jobs_db(base_dir: Path, instance: str, lib_b_id: str) -> Path:
-    inst_dir = base_dir / "instances" / instance
-    candidates = list(inst_dir.rglob("jobs.db"))
-    if not candidates:
-        candidates = list(base_dir.rglob("jobs.db"))
-    for p in candidates:
-        if lib_b_id in str(p) or len(candidates) == 1:
-            return p
-    return candidates[0]
+        common.kill_group(proc)
 
 
 def has_persisted_checkpoint(jobs_db_path: Path, job_id: str) -> bool:
@@ -228,7 +222,7 @@ def main() -> int:
     parser.add_argument("--daemon-bin", type=Path, default=DEFAULT_DAEMON_BIN)
     parser.add_argument("--cli-bin", type=Path, default=DEFAULT_CLI_BIN)
     parser.add_argument("--size-mib", type=int, default=FILE_SIZE_BYTES // (1024 * 1024))
-    parser.add_argument("--keep-tmp", action="store_true", help="Preserve temp workspace on exit")
+    common.add_arguments(parser)
     args = parser.parse_args()
 
     if not args.daemon_bin.exists() or not args.cli_bin.exists():
@@ -240,8 +234,10 @@ def main() -> int:
 
     file_size = max(128, args.size_mib) * 1024 * 1024
 
-    tmp_ctx = tempfile.TemporaryDirectory(prefix="sd-phase11-twonode-")
-    work_root = Path(tmp_ctx.name)
+    # Two sources, the destination and its staging file, plus daemon state.
+    work_root = common.make_workspace(
+        args.tmp_root, "sd-phase11-twonode-", file_size // (1024 * 1024) * 4 + 512
+    )
     base_dir = work_root / "base"
     src_dir = work_root / "src"
     dst_dir = work_root / "dst"
@@ -256,6 +252,10 @@ def main() -> int:
 
     try:
         print(f"Workspace: {work_root} (file_size={file_size} bytes)")
+        common.isolate_environment(work_root)
+        print(f"Relay: {common.start_relay(args.relay_bin, args.public_relay)}")
+        for instance in (INST_A, INST_B):
+            common.require_free_port(instance)
 
         print("1. Starting two isolated daemons and assigning distinct device slugs...")
         proc_a = start_daemon(args.daemon_bin, args.cli_bin, base_dir, INST_A, log_a)
@@ -291,8 +291,11 @@ def main() -> int:
         lib_b = cli_json(args.cli_bin, base_dir, INST_B, ["library", "create", "ValLibB"])
         lib_a_id = lib_a["library_id"]
         lib_b_id = lib_b["library_id"]
-        run_cli(args.cli_bin, base_dir, INST_A, ["library", "switch", lib_a_id], fmt="human")
-        run_cli(args.cli_bin, base_dir, INST_B, ["library", "switch", lib_b_id], fmt="human")
+        for instance, library_id in ((INST_A, lib_a_id), (INST_B, lib_b_id)):
+            rc, out, err = run_cli(
+                args.cli_bin, base_dir, instance, ["library", "switch", "--library-id", library_id], fmt="human"
+            )
+            assert rc == 0, f"library switch failed on {instance}: {out}\n{err}"
         print(f"   Libraries created: lib_a={lib_a_id}, lib_b={lib_b_id}")
 
         print("2. Pairing devices (credentials redacted from logs)...")
@@ -307,6 +310,9 @@ def main() -> int:
         wait_peers_connected(args.cli_bin, base_dir, INST_A)
         wait_peers_connected(args.cli_bin, base_dir, INST_B)
         print(f"   Paired and connected via session {pair_gen['session_id']}")
+        for instance in (INST_A, INST_B):
+            common.trust_peer(lambda words: cli_json(args.cli_bin, base_dir, instance, words))
+        print("   Both peers started grant_only; each owner opted the other into legacy_trusted")
 
         print("3. Creating >= 128 MiB test fixtures and replicating catalog...")
         src_payload = src_dir / "payload_large.bin"
@@ -361,7 +367,7 @@ def main() -> int:
         assert listing.get("total_count", 0) >= 2, f"Expected >= 2 replicated entries on Node B, got {listing}"
         print(f"   Replicated catalog on Node B: total_count={listing['total_count']}")
 
-        print("4. Dispatching 256 MiB pull and waiting for durable checkpoint persistence...")
+        print(f"4. Dispatching {file_size >> 20} MiB pull and waiting for durable checkpoint persistence...")
         dst_payload = dst_dir / "payload_large.bin"
         copy_in = {
             "sources": {"paths": [{"Physical": {"device_slug": SLUG_A, "path": str(src_payload)}}]},
@@ -373,7 +379,7 @@ def main() -> int:
             "copy_method": "Auto",
             "on_conflict": None,
         }
-        jobs_db = find_jobs_db(base_dir, INST_B, lib_b_id)
+        jobs_db = common.find_jobs_db(base_dir, INST_B, lib_b_id)
         with sqlite3.connect(f"file:{jobs_db}?mode=ro", uri=True) as conn:
             copy_jobs_before = {row[0] for row in conn.execute("SELECT id FROM jobs WHERE name = 'file_copy'")}
         job1 = cli_json(
@@ -512,7 +518,7 @@ def main() -> int:
         if args.keep_tmp:
             print(f"Preserved workspace at {work_root}")
         else:
-            tmp_ctx.cleanup()
+            shutil.rmtree(work_root, ignore_errors=True)
 
 
 if __name__ == "__main__":
