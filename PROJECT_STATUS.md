@@ -38,6 +38,19 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Phase 1.2.3b1-R2.1a validation infrastructure (December 27, branch
+`publish/integrate/phase1-2-3b1-upstream`, commits `a73b53e77..aa6cbc069`).
+Four fork suites are registered in the Acceptance group, the ten fork test
+Clippy diagnostics are fixed, `development/setup_bun.sh` installs the pinned
+Bun, and the three two-node harnesses work with current peer access modes.
+The four suites, `peer_data_access_policy_test`, the three TypeScript bridge
+suites and harness smoke runs pass on Linux. This is not the full regression
+run, and `sd-ffmpeg` and the Tauri app are not linted on this host. The `5/3`
+copy counter is duplicate accounting in streamed copies and is not yet fixed.
+A workspace-wide Clippy run can overwrite `target/debug` with release
+binaries, so rebuild before the harnesses. Next gate: Phase 1.2.3b1-R2.1b.
+Handoff: `development/PHASE1_2_3B1_R2_1A_HANDOFF.md`.
+
 Phase 1.2.3b1-R2.0 upstream sync and branch audit (December 27, branch
 `publish/integrate/phase1-2-3b1-upstream`, merge `63eb9fb2e`). Fast-forwarded
 fork `main` (`origin/main`) to pinned upstream `4c2d8349c` with zero unique
@@ -48,8 +61,8 @@ on 8 affected crates, `sd-pvcache` (17 unit, 18 integration), byte-identical
 generated TS types (154 ops, 128 queries), 484 filtered `sd-core --lib` tests,
 and 11 focused integration suites pass on Linux (two sandbox FS errors passed
 on rerun outside the sandbox). No branches deleted; PR #3442 unchanged. Next
-gate: Phase 1.2.3b1-R2.1 (full regression suites, Clippy cleanup, `xtask`
-registration, two-node scripts). Handoff:
+gate at the time: Phase 1.2.3b1-R2.1 (full regression suites, Clippy cleanup,
+`xtask` registration, two-node scripts). Handoff:
 `development/PHASE1_2_3B1_R2_0_HANDOFF.md`.
 
 Phase 1.2.3b1-R1 upstream integration (December 25, branch
