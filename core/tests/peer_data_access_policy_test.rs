@@ -191,6 +191,8 @@ impl PeerClient {
 	}
 }
 
+type ActiveConnections = Arc<RwLock<HashMap<(EndpointId, Vec<u8>), Connection>>>;
+
 struct PolicyFixture {
 	_temp: TempDir,
 	relay: LocalRelay,
@@ -200,7 +202,7 @@ struct PolicyFixture {
 	source_id: Uuid,
 	allowed_dir: PathBuf,
 	registry: Arc<RwLock<DeviceRegistry>>,
-	_active_connections: Arc<RwLock<HashMap<(EndpointId, Vec<u8>), Connection>>>,
+	_active_connections: ActiveConnections,
 	owner_endpoint: Endpoint,
 	_remote_ops: Arc<RemoteOpsProtocolHandler>,
 	messaging: Arc<MessagingProtocolHandler>,
@@ -1242,7 +1244,7 @@ async fn t11_remote_copy_move_delete_and_agent_writes_restricted() -> anyhow::Re
 		drop(c_write);
 		let read = read_be_rmp::<_, FileDeleteMessage>(&mut c_read).await;
 		assert!(read.is_err());
-		let _ = server_task.await?;
+		server_task.await?;
 		assert!(victim.exists());
 	}
 	assert!(f

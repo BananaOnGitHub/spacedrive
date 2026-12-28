@@ -332,15 +332,11 @@ struct RemoteOpsEnumerator {
 	library_id: Uuid,
 	opened_cursors: Mutex<HashSet<String>>,
 	closed_cursors: Mutex<HashSet<String>>,
-	intercept: Mutex<
-		Option<
-			Box<
-				dyn FnMut(&EnumerateDirectoryInput, Option<serde_json::Value>) -> InterceptDecision
-					+ Send,
-			>,
-		>,
-	>,
+	intercept: Mutex<Option<Intercept>>,
 }
+
+type Intercept =
+	Box<dyn FnMut(&EnumerateDirectoryInput, Option<serde_json::Value>) -> InterceptDecision + Send>;
 
 enum InterceptDecision {
 	PassThrough,

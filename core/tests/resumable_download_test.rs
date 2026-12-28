@@ -837,7 +837,7 @@ async fn wait_job_terminal(receiver: &ReceiverNode, job_id: Uuid, timeout: Durat
 	let lib = receiver.library().await;
 	let deadline = tokio::time::Instant::now() + timeout;
 	loop {
-		if let Some(info) = lib.jobs().get_job_info(job_id.into()).await.ok().flatten() {
+		if let Some(info) = lib.jobs().get_job_info(job_id).await.ok().flatten() {
 			if matches!(
 				info.status,
 				JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
@@ -846,7 +846,7 @@ async fn wait_job_terminal(receiver: &ReceiverNode, job_id: Uuid, timeout: Durat
 			}
 		}
 		if tokio::time::Instant::now() >= deadline {
-			let cur = lib.jobs().get_job_info(job_id.into()).await.ok().flatten();
+			let cur = lib.jobs().get_job_info(job_id).await.ok().flatten();
 			panic!("timed out waiting for job {job_id} terminal status; last={cur:?}");
 		}
 		tokio::time::sleep(Duration::from_millis(25)).await;
@@ -862,13 +862,13 @@ async fn wait_job_status(
 	let lib = receiver.library().await;
 	let deadline = tokio::time::Instant::now() + timeout;
 	loop {
-		if let Some(info) = lib.jobs().get_job_info(job_id.into()).await.ok().flatten() {
+		if let Some(info) = lib.jobs().get_job_info(job_id).await.ok().flatten() {
 			if info.status == want {
 				return info;
 			}
 		}
 		if tokio::time::Instant::now() >= deadline {
-			let cur = lib.jobs().get_job_info(job_id.into()).await.ok().flatten();
+			let cur = lib.jobs().get_job_info(job_id).await.ok().flatten();
 			panic!("timed out waiting for job {job_id} status {want:?}; last={cur:?}");
 		}
 		tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1325,7 +1325,7 @@ async fn t07_t18_forced_receiver_termination_and_restart_resumes_nonzero() {
 	let lib = receiver.library().await;
 	let resumed_info = lib
 		.jobs()
-		.get_job_info(job_id.into())
+		.get_job_info(job_id)
 		.await
 		.expect("get_job_info")
 		.expect("job present after restart");
@@ -1394,7 +1394,7 @@ async fn t19_resumed_download_survives_delayed_peer_availability() {
 	let lib = receiver.library().await;
 	let waiting = lib
 		.jobs()
-		.get_job_info(job_id.into())
+		.get_job_info(job_id)
 		.await
 		.expect("get_job_info")
 		.expect("resumed job present");
@@ -1478,7 +1478,7 @@ async fn t20_cancel_while_waiting_for_unavailable_peer() {
 	let lib = receiver.library().await;
 	let waiting = lib
 		.jobs()
-		.get_job_info(job_id.into())
+		.get_job_info(job_id)
 		.await
 		.expect("get_job_info")
 		.expect("resumed job present");
