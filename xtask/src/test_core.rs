@@ -262,6 +262,19 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Agent grants acceptance test",
 		&["--test", "agent_grants_acceptance_test"],
 	),
+	// Read-only live enumeration of a granted source by a paired device, and
+	// the bounded transfer plan built from it. A peer left at the pairing
+	// default (grant_only) reaches nothing the grant does not cover.
+	acceptance(
+		"sd-core",
+		"Agent enumeration test",
+		&["--test", "agent_enumeration_test"],
+	),
+	acceptance(
+		"sd-core",
+		"Transfer plan test",
+		&["--test", "transfer_plan_test"],
+	),
 	acceptance("sd-cli", "Grant CLI test", &["--test", "grant_test"]),
 	// Agent writes (docs/core/design/agent-writes.md): preconditions, keep
 	// both on a create collision, staging, undo and protected files.
@@ -475,6 +488,20 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"sd-core",
 		"Copy action test",
 		&["--test", "copy_action_test"],
+	),
+	// A copy that lost, skipped or could not verify a file must not report
+	// success.
+	acceptance(
+		"sd-core",
+		"Copy false success test",
+		&["--test", "copy_false_success_test"],
+	),
+	// Verified downloads between two daemons: checkpoints, resume after a
+	// kill, cancellation, and destinations that changed underneath.
+	acceptance(
+		"sd-core",
+		"Resumable download test",
+		&["--test", "resumable_download_test"],
 	),
 	acceptance(
 		"sd-core",
